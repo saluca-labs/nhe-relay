@@ -14,6 +14,7 @@
 //   RELAY_HMAC_KEY  - 32+ character HMAC key (secret, never printed)
 //   RELAY_ENABLED   - "yes" to accept traffic (ships off)
 //   NHE_RELAY_PORT  - TCP port to listen on (falls back to PORT, then errors out)
+//   TRUSTED_PROXIES - comma list of IPs/CIDRs whose x-forwarded-for is trusted (default: none)
 //
 // Provider secrets (e.g. LLM_KEY) are read from process.env at call time, same as Worker secrets.
 // The config file (relay.config.js) names which secret each provider needs.
@@ -135,6 +136,101 @@ export function resolvePort(processEnv) {
 }
 
 /**
+ * Parse a comma-separated list of IPs or CIDRs into an array. Empty or unset yields an empty
+ * array, which means no peer is trusted and x-forwarded-for is never read.
+ * @param {string | undefined} raw
+ * @returns {string[]}
+ */
+export function parseTrustedProxies(raw) {
+    if (typeof raw !== "string" || raw.length === 0) return [];
+    return raw.split(",").map(s => s.trim()).filter(Boolean);
+}
+
+/**
+ * Normalise an IP address: strip the IPv6-mapped IPv4 prefix so ::ffff:127.0.0.1 matches
+ * 127.0.0.1.
+ * @param {string} addr
+ * @returns {string}
+ */
+function normalizeIp(addr) {
+    if (addr.startsWith("::ffff:")) return addr.slice(7);
+    return addr;
+}
+
+/**
+ * Convert an IPv4 dotted-quad to an unsigned 32-bit integer. Returns null for non-IPv4.
+ * @param {string} ip
+ * @returns {number | null}
+ */
+function ipv4ToInt(ip) {
+    const parts = ip.split(".");
+    if (parts.length !== 4) return null;
+    let n = 0;
+    for (const p of parts) {
+        const v = Number(p);
+        if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+        n = (n << 8) | v;
+    }
+    return n >>> 0;
+}
+
+/**
+ * Test whether a single address matches one trusted-proxy entry (exact IP or CIDR).
+ * @param {string} addr
+ * @param {string} entry
+ * @returns {boolean}
+ */
+function ipInEntry(addr, entry) {
+    const norm = normalizeIp(addr);
+    if (entry.includes("/")) {
+        const slash = entry.indexOf("/");
+        const net = entry.slice(0, slash);
+        const prefixLen = Number(entry.slice(slash + 1));
+        if (!Number.isInteger(prefixLen) || prefixLen < 0 || prefixLen > 32) return false;
+        const netInt = ipv4ToInt(net);
+        const addrInt = ipv4ToInt(norm);
+        if (netInt === null || addrInt === null) return false;
+        const mask = prefixLen === 0 ? 0 : (~0 << (32 - prefixLen)) >>> 0;
+        return (addrInt & mask) === (netInt & mask);
+    }
+    return norm === entry || addr === entry;
+}
+
+/**
+ * Test whether a peer address is in the trusted-proxy list.
+ * @param {string | undefined} addr
+ * @param {string[]} trustedProxies
+ * @returns {boolean}
+ */
+export function isTrustedProxy(addr, trustedProxies) {
+    if (!addr || trustedProxies.length === 0) return false;
+    return trustedProxies.some(entry => ipInEntry(addr, entry));
+}
+
+/**
+ * Resolve the client IP for rate-limiting and logging. On Cloudflare, cf-connecting-ip is
+ * set directly. On a self-hosted Node server, x-forwarded-for is trusted only when the
+ * immediate peer (socket address) is in TRUSTED_PROXIES; otherwise the socket address is
+ * used, so a direct client cannot spoof its IP by sending an X-Forwarded-For header.
+ * @param {import("node:http").IncomingMessage} req
+ * @param {string[]} trustedProxies
+ * @returns {string}
+ */
+export function resolveClientIp(req, trustedProxies) {
+    if (req.headers["cf-connecting-ip"]) {
+        return req.headers["cf-connecting-ip"];
+    }
+    const socketAddr = req.socket?.remoteAddress ?? "";
+    if (isTrustedProxy(socketAddr, trustedProxies)) {
+        const xff = req.headers["x-forwarded-for"];
+        if (typeof xff === "string") {
+            return xff.split(",")[0].trim();
+        }
+    }
+    return socketAddr;
+}
+
+/**
  * Create the HTTP server. Returns the server instance.
  * @param {object} opts - { port, host, env, limiter }
  */
@@ -146,17 +242,21 @@ export function createServer(opts = {}) {
 
     if (!env.LIMITER) env.LIMITER = makeLimiterBinding(limiter);
 
-    // IP extraction: on Cloudflare, cf-connecting-ip is set. On a direct Node server behind a
-    // proxy, x-forwarded-for is the first untrusted hop. Behind no proxy, the socket address.
+    // Trusted proxies: only peers in this list may set the client IP via x-forwarded-for.
+    const trustedProxies = parseTrustedProxies(env.TRUSTED_PROXIES);
+
+    // IP extraction: on Cloudflare, cf-connecting-ip is set. On a self-hosted Node server,
+    // x-forwarded-for is trusted only from a configured trusted proxy; otherwise the socket
+    // address is used, so a direct client cannot spoof its IP.
     const server = http.createServer(async (req, res) => {
         try {
             const body = await readBody(req, 1_048_576);
             let request = toRequest(req, body);
 
-            // If there is no cf-connecting-ip, fall back to x-forwarded-for or the socket.
+            // If there is no cf-connecting-ip, resolve the client IP through the trusted-proxy
+            // logic and set it so the Worker entry sees a uniform header.
             if (!request.headers.get("cf-connecting-ip")) {
-                const xff = req.headers["x-forwarded-for"];
-                const ip = typeof xff === "string" ? xff.split(",")[0].trim() : req.socket.remoteAddress ?? "";
+                const ip = resolveClientIp(req, trustedProxies);
                 // Mutate the Request's headers by constructing a new one.
                 const newHeaders = new Headers(request.headers);
                 newHeaders.set("cf-connecting-ip", ip);

@@ -2,7 +2,7 @@
 // Copyright 2026 Saluca Labs
 
 import { describe, it, expect } from "./expect.js";
-import { buildEnv, makeLimiterBinding, toRequest, createServer } from "../host/server.js";
+import { buildEnv, makeLimiterBinding, toRequest, createServer, parseTrustedProxies, isTrustedProxy, resolveClientIp } from "../host/server.js";
 import { LocalLimiter } from "../src/local-limiter.js";
 import { genesis } from "../src/chain.js";
 import { env as testEnv, HMAC } from "./helpers.js";
@@ -111,5 +111,76 @@ describe("Node server end-to-end", () => {
         expect(body.reason).toBe("kill_switch");
 
         server.close();
+    });
+});
+
+describe("trusted proxy IP resolution", () => {
+    function mockReq(opts) {
+        return {
+            headers: opts.headers || {},
+            socket: { remoteAddress: opts.remoteAddress ?? "" },
+        };
+    }
+
+    it("parseTrustedProxies: empty or unset yields empty array", () => {
+        expect(parseTrustedProxies(undefined)).toEqual([]);
+        expect(parseTrustedProxies("")).toEqual([]);
+        expect(parseTrustedProxies("   ")).toEqual([]);
+    });
+
+    it("parseTrustedProxies: parses comma-separated IPs and CIDRs, trimming whitespace", () => {
+        expect(parseTrustedProxies("127.0.0.1")).toEqual(["127.0.0.1"]);
+        expect(parseTrustedProxies("10.0.0.0/8, 192.168.1.1")).toEqual(["10.0.0.0/8", "192.168.1.1"]);
+    });
+
+    it("isTrustedProxy: exact IP match (with IPv6-mapped IPv4 normalisation)", () => {
+        expect(isTrustedProxy("127.0.0.1", ["127.0.0.1"])).toBe(true);
+        expect(isTrustedProxy("::ffff:127.0.0.1", ["127.0.0.1"])).toBe(true);
+        expect(isTrustedProxy("9.9.9.9", ["127.0.0.1"])).toBe(false);
+        expect(isTrustedProxy(undefined, ["127.0.0.1"])).toBe(false);
+        expect(isTrustedProxy("127.0.0.1", [])).toBe(false);
+    });
+
+    it("isTrustedProxy: CIDR match", () => {
+        expect(isTrustedProxy("10.1.2.3", ["10.0.0.0/8"])).toBe(true);
+        expect(isTrustedProxy("11.0.0.1", ["10.0.0.0/8"])).toBe(false);
+        expect(isTrustedProxy("192.168.1.50", ["192.168.1.0/24"])).toBe(true);
+        expect(isTrustedProxy("192.168.2.1", ["192.168.1.0/24"])).toBe(false);
+    });
+
+    it("untrusted peer 127.0.0.1 with X-Forwarded-For: 9.9.9.9 yields 127.0.0.1", () => {
+        const req = mockReq({
+            remoteAddress: "127.0.0.1",
+            headers: { "x-forwarded-for": "9.9.9.9" },
+        });
+        const proxies = parseTrustedProxies(""); // no trusted proxies
+        expect(resolveClientIp(req, proxies)).toBe("127.0.0.1");
+    });
+
+    it("trusted peer 127.0.0.1 with X-Forwarded-For: 9.9.9.9 yields 9.9.9.9", () => {
+        const req = mockReq({
+            remoteAddress: "127.0.0.1",
+            headers: { "x-forwarded-for": "9.9.9.9" },
+        });
+        const proxies = parseTrustedProxies("127.0.0.1");
+        expect(resolveClientIp(req, proxies)).toBe("9.9.9.9");
+    });
+
+    it("trusted peer with multi-hop X-Forwarded-For yields the first hop", () => {
+        const req = mockReq({
+            remoteAddress: "10.0.0.1",
+            headers: { "x-forwarded-for": "9.9.9.9, 8.8.8.8, 7.7.7.7" },
+        });
+        const proxies = parseTrustedProxies("10.0.0.0/8");
+        expect(resolveClientIp(req, proxies)).toBe("9.9.9.9");
+    });
+
+    it("cf-connecting-ip takes priority over x-forwarded-for", () => {
+        const req = mockReq({
+            remoteAddress: "127.0.0.1",
+            headers: { "cf-connecting-ip": "1.2.3.4", "x-forwarded-for": "9.9.9.9" },
+        });
+        const proxies = parseTrustedProxies("127.0.0.1");
+        expect(resolveClientIp(req, proxies)).toBe("1.2.3.4");
     });
 });
