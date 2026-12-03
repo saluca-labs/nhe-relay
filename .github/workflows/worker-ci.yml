@@ -34,3 +34,31 @@ jobs:
       - run: node tools/check-contract-pin.mjs
       - run: node tools/guard-mutations.mjs
       - run: node tools/deploy.mjs --dry-run > /dev/null
+
+  image:
+    name: Image CI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
+        with:
+          node-version: 24
+      - name: Build nhe-relay image
+        run: docker build -t nhe-relay:latest .
+      - name: Run image and probe /healthz and /health
+        run: |
+          set -e
+          docker run -d --name nhe-relay -p 8787:8787 \
+            -e RELAY_ENABLED=yes \
+            -e RELAY_HMAC_KEY=ci-dummy-hmac-key-not-real-0123456789abcdef \
+            nhe-relay:latest
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8787/healthz || true)
+            if [ "$code" = "200" ]; then echo "healthz up"; break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/healthz
+          curl -fsS http://127.0.0.1:8787/health
+          docker stop nhe-relay || true
