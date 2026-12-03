@@ -62,7 +62,7 @@ export default {
         }
         if (request.method === "OPTIONS")
             return new Response(null, { status: 204, headers: corsHeaders(origin, cors) });
-        if (url.pathname === "/health" && request.method === "GET") {
+        if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {
             return json(200, { ok: config !== null, service: "nhe-relay", version: VERSION, enabled: env.RELAY_ENABLED === "yes", config: error ? "unreadable" : "ok" }, origin, cors);
         }
         const ip = request.headers.get("cf-connecting-ip") ?? "";

@@ -13,6 +13,7 @@
 // Required environment:
 //   RELAY_HMAC_KEY  - 32+ character HMAC key (secret, never printed)
 //   RELAY_ENABLED   - "yes" to accept traffic (ships off)
+//   NHE_RELAY_PORT  - TCP port to listen on (falls back to PORT, then errors out)
 //
 // Provider secrets (e.g. LLM_KEY) are read from process.env at call time, same as Worker secrets.
 // The config file (relay.config.js) names which secret each provider needs.
@@ -114,11 +115,31 @@ export function readBody(req, maxBytes) {
 }
 
 /**
+ * Resolve the listen port from the environment. NHE_RELAY_PORT takes priority, then PORT. An
+ * unset, empty, non-numeric or out-of-range port throws instead of producing NaN and letting
+ * http.Server listen fail with ERR_SOCKET_BAD_PORT. The caller prints the message and exits
+ * non-zero, so a misconfigured container stops loudly instead of silently binding nothing.
+ * @param {Record<string, string | undefined>} processEnv
+ * @returns {number}
+ */
+export function resolvePort(processEnv) {
+    const raw = processEnv.NHE_RELAY_PORT ?? processEnv.PORT;
+    if (raw === undefined || raw === "") {
+        throw new Error("NHE_RELAY_PORT (or PORT) must be set to a port number");
+    }
+    const port = Number(raw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`invalid port: ${raw} (expected an integer in 1..65535)`);
+    }
+    return port;
+}
+
+/**
  * Create the HTTP server. Returns the server instance.
  * @param {object} opts - { port, host, env, limiter }
  */
 export function createServer(opts = {}) {
-    const port = opts.port ?? Number(process.env.PORT) ?? 8787;
+    const port = opts.port ?? resolvePort(process.env);
     const host = opts.host ?? process.env.HOST ?? "127.0.0.1";
     const env = opts.env ?? buildEnv(process.env);
     const limiter = opts.limiter ?? new LocalLimiter();
@@ -171,9 +192,15 @@ export function startServer(opts = {}) {
     return server;
 }
 
-// When run directly (node host/server.js), start the server.
+// When run directly (node host/server.js), start the server. A bad or missing port prints a
+// message and exits non-zero instead of letting http.Server emit ERR_SOCKET_BAD_PORT.
 // import.meta.url check for dual ESM/test compatibility.
 if (import.meta.url === `file://${process.argv[1]}`) {
-    startServer();
+    try {
+        startServer();
+    } catch (e) {
+        console.error(`nhe-relay: ${e instanceof Error ? e.message : e}`);
+        process.exit(2);
+    }
 }
 
