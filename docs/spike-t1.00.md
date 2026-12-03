@@ -163,7 +163,7 @@ matches `127.0.0.1`).
 Tested in `test/server.test.js` (8 new tests):
 - An untrusted peer 127.0.0.1 carrying `X-Forwarded-For: 9.9.9.9` yields IP 127.0.0.1.
 - With 127.0.0.1 in `TRUSTED_PROXIES`, the same header yields 9.9.9.9.
-- CIDR match: 10.1.2.3 is trusted under `10.0.0.0/8`; 11.0.0.1 is not.
+- CIDR match: 203.0.113.50 is trusted under `203.0.113.0/24`; 203.0.114.1 is not.
 - `cf-connecting-ip` takes priority over `x-forwarded-for`.
 - Planted fault (revert to the old unconditional `x-forwarded-for` read): the "untrusted
   peer yields 127.0.0.1" test goes RED because it yields 9.9.9.9 instead.

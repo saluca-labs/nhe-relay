@@ -130,7 +130,7 @@ describe("trusted proxy IP resolution", () => {
 
     it("parseTrustedProxies: parses comma-separated IPs and CIDRs, trimming whitespace", () => {
         expect(parseTrustedProxies("127.0.0.1")).toEqual(["127.0.0.1"]);
-        expect(parseTrustedProxies("10.0.0.0/8, 192.168.1.1")).toEqual(["10.0.0.0/8", "192.168.1.1"]);
+        expect(parseTrustedProxies("203.0.113.0/24, 198.51.100.1")).toEqual(["203.0.113.0/24", "198.51.100.1"]);
     });
 
     it("isTrustedProxy: exact IP match (with IPv6-mapped IPv4 normalisation)", () => {
@@ -142,10 +142,10 @@ describe("trusted proxy IP resolution", () => {
     });
 
     it("isTrustedProxy: CIDR match", () => {
-        expect(isTrustedProxy("10.1.2.3", ["10.0.0.0/8"])).toBe(true);
-        expect(isTrustedProxy("11.0.0.1", ["10.0.0.0/8"])).toBe(false);
-        expect(isTrustedProxy("192.168.1.50", ["192.168.1.0/24"])).toBe(true);
-        expect(isTrustedProxy("192.168.2.1", ["192.168.1.0/24"])).toBe(false);
+        expect(isTrustedProxy("203.0.113.50", ["203.0.113.0/24"])).toBe(true);
+        expect(isTrustedProxy("203.0.114.1", ["203.0.113.0/24"])).toBe(false);
+        expect(isTrustedProxy("198.51.100.50", ["198.51.100.0/24"])).toBe(true);
+        expect(isTrustedProxy("198.51.101.1", ["198.51.100.0/24"])).toBe(false);
     });
 
     it("untrusted peer 127.0.0.1 with X-Forwarded-For: 9.9.9.9 yields 127.0.0.1", () => {
@@ -168,10 +168,10 @@ describe("trusted proxy IP resolution", () => {
 
     it("trusted peer with multi-hop X-Forwarded-For yields the first hop", () => {
         const req = mockReq({
-            remoteAddress: "10.0.0.1",
+            remoteAddress: "203.0.113.1",
             headers: { "x-forwarded-for": "9.9.9.9, 8.8.8.8, 7.7.7.7" },
         });
-        const proxies = parseTrustedProxies("10.0.0.0/8");
+        const proxies = parseTrustedProxies("203.0.113.0/24");
         expect(resolveClientIp(req, proxies)).toBe("9.9.9.9");
     });
 
