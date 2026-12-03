@@ -23,6 +23,24 @@ import { createWalkthrough } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
 
+/**
+ * Tools whose result carries no side effects on a backend. When the audit-sink delivery fails
+ * for a read tool, the result is still returned (with receipt_delivery: "failed") because
+ * nothing was changed. For a non-read tool, a failed delivery means the call cannot be proven
+ * in the audit chain, so the call is refused (cannot tell is a refusal).
+ */
+const READ_TOOLS = new Set([
+  "soul.memory_search",
+  "soul.identity",
+  "knowledge.recall",
+  "tiresias.policy_check",
+  "soul.workspace_reuse",
+]);
+
+function isReadTool(toolName) {
+  return READ_TOOLS.has(toolName);
+}
+
 const SERVER_INFO = { name: "nhe-relay", version: "0.1.0" };
 const SERVER_CAPS = { tools: { listChanged: false } };
 
@@ -234,7 +252,9 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   const policyDecision = await decide(deps, harness, identity, toolName, args);
   if (policyDecision.action !== "proceed") {
     const supervised = policyDecision.action === "request_approval";
-    const receipt = await receiptFor(env, deps, identity, toolName, supervised ? "supervised" : "denied");
+    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, supervised ? "supervised" : "denied");
+    const meta = { receipt };
+    if (delivery === "failed") meta.receipt_delivery = "failed";
     return {
       status: 200,
       body: {
@@ -245,7 +265,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           content: [{ type: "text", text: supervised
             ? `Approval required: ${policyDecision.reason}. The call was not run.`
             : `Policy denied: ${policyDecision.reason}` }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -254,7 +274,9 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   // 1b. Grant check: the employee's grants must authorise this tool.
   const emp = findEmployee(harness, identity.employeeId);
   if (!emp || !hasGrant(emp.grants, toolName)) {
-    const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "denied");
+    const meta = { receipt };
+    if (delivery === "failed") meta.receipt_delivery = "failed";
     return {
       status: 200,
       body: {
@@ -263,7 +285,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         result: {
           isError: true,
           content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -274,7 +296,9 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   try {
     result = await dispatchTool(toolName, args, env, deps, identity, harness);
   } catch (e) {
-    const receipt = await receiptFor(env, deps, identity, toolName, "error");
+    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "error");
+    const meta = { receipt };
+    if (delivery === "failed") meta.receipt_delivery = "failed";
     return {
       status: 200,
       body: {
@@ -283,14 +307,34 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         result: {
           isError: true,
           content: [{ type: "text", text: `Backend error: ${e instanceof Error ? e.message : "unknown"}` }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
   }
 
-  // 3. Receipt: every turn is receipted (D20).
-  const receipt = await receiptFor(env, deps, identity, toolName, "ok");
+  // 3. Receipt: every turn is receipted (D20). When AUDIT_SINK_URL is configured and the
+  // delivery fails, a non-read tool call is refused (cannot tell is a refusal): the result
+  // is replaced with an error so the call cannot succeed without a provable audit entry.
+  const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "ok");
+
+  if (delivery === "failed" && !isReadTool(toolName)) {
+    return {
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: "Receipt delivery to audit sink failed; call refused (cannot tell is a refusal)." }],
+          _meta: { receipt, receipt_delivery: "failed" }
+        }
+      }
+    };
+  }
+
+  const meta = { receipt };
+  if (delivery === "failed") meta.receipt_delivery = "failed";
 
   if (result.structuredContent) {
     return {
@@ -302,7 +346,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           isError: false,
           content: [{ type: "text", text: JSON.stringify(result.structuredContent) }],
           structuredContent: result.structuredContent,
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -316,7 +360,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
       result: {
         isError: false,
         content: result.content ?? [{ type: "text", text: JSON.stringify(result) }],
-        _meta: { receipt }
+        _meta: meta
       }
     }
   };
@@ -330,14 +374,38 @@ async function receiptFor(env, deps, identity, toolName, outcome) {
   const key = env.RELAY_HMAC_KEY;
   const sessionHash = await keyedId(key, "harness", identity.entityId);
   const ts = Math.floor((deps.now ? deps.now() : Date.now()) / 1000);
-  const receipt = await issueReceipt(key, {
+  const fields = {
     entity_id: identity.entityId,
     session_hash: sessionHash,
     tool: toolName,
     outcome,
     ts
-  });
-  return receipt;
+  };
+  const receipt = await issueReceipt(key, fields);
+
+  // When AUDIT_SINK_URL is configured, post the receipt (fields plus HMAC) to the audit
+  // sink so the call is provable in the chain. If the post fails, delivery is "failed" and
+  // the caller refuses non-read tool calls (cannot tell is a refusal).
+  let delivery = "ok";
+  const sinkUrl = env.AUDIT_SINK_URL;
+  if (typeof sinkUrl === "string" && sinkUrl.length > 0) {
+    try {
+      const headers = { "content-type": "application/json" };
+      const sinkSecret = env.AUDIT_SINK_SECRET;
+      if (sinkSecret) headers.authorization = `Bearer ${sinkSecret}`;
+      const resp = await deps.fetcher(sinkUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...fields, receipt }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) delivery = "failed";
+    } catch {
+      delivery = "failed";
+    }
+  }
+
+  return { receipt, delivery };
 }
 
 
