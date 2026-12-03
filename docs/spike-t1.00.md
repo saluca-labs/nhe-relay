@@ -131,6 +131,61 @@ An audit chain consumer (a provenance ledger) receives these receipts and can ve
 chain without reading any content: each receipt carries the hash root and the HMAC, so the
 chain is verifiable without the player's words or the model's reply.
 
+### Harness MCP tool-call receipts (check C)
+
+The harness MCP server (`src/harness/mcp-server.js`) issues a chained receipt for every
+tools/call. When `AUDIT_SINK_URL` is configured, `receiptFor` posts the receipt (the signed
+fields plus the HMAC hex) to that URL over HTTP, so every tool call is provable in the audit
+chain. If the post fails (non-2xx or network error), the result carries
+`receipt_delivery: "failed"` and non-read tool calls are refused: the result is replaced
+with an error so the call cannot succeed without a provable audit entry (cannot tell is a
+refusal). Read tools (soul.memory_search, soul.identity, knowledge.recall,
+tiresias.policy_check, soul.workspace_reuse) still return their result since nothing was
+changed. The delivery check runs before the result is returned, so the refusal happens
+before any write is confirmed.
+
+Tested with a real local HTTP listener (a real socket, not a stub):
+- After one successful tool call, the listener received exactly one receipt whose HMAC
+  verifies with `RELAY_HMAC_KEY` via `checkReceipt`.
+- A non-read tool call (soul.memory_write) is refused when the sink returns 500.
+- A read tool call (soul.memory_search) returns its result even when the sink returns 500.
+- Planted fault (disable the sink POST): the "posts exactly one receipt" test goes RED.
+
+### Trusted proxy IP resolution (checks A and B)
+
+The self-hosted Node server (`host/server.js`) now reads `TRUSTED_PROXIES`, a comma-separated
+list of IPs or CIDRs (default empty). The `x-forwarded-for` header is trusted only when the
+immediate peer (`req.socket.remoteAddress`) is in that list; otherwise the socket address is
+used, so a direct client cannot spoof its IP by sending an `X-Forwarded-For` header. Supports
+exact IP match and CIDR notation, with IPv6-mapped IPv4 normalisation (`::ffff:127.0.0.1`
+matches `127.0.0.1`).
+
+Tested in `test/server.test.js` (8 new tests):
+- An untrusted peer 127.0.0.1 carrying `X-Forwarded-For: 9.9.9.9` yields IP 127.0.0.1.
+- With 127.0.0.1 in `TRUSTED_PROXIES`, the same header yields 9.9.9.9.
+- CIDR match: 10.1.2.3 is trusted under `10.0.0.0/8`; 11.0.0.1 is not.
+- `cf-connecting-ip` takes priority over `x-forwarded-for`.
+- Planted fault (revert to the old unconditional `x-forwarded-for` read): the "untrusted
+  peer yields 127.0.0.1" test goes RED because it yields 9.9.9.9 instead.
+
+The `x-forwarded-for` header read is inside the `isTrustedProxy` branch only (check B).
+
+## Acceptance check status
+
+| Check | Status | Evidence |
+|---|---|---|
+| A: TRUSTED_PROXIES test | MET | `node --test test/server.test.js`: 15 tests pass, planted fault (unconditional x-forwarded-for) shown RED |
+| B: x-forwarded-for only in trusted-proxy branch | MET | `grep -n x-forwarded-for host/server.js`: the header read at line 226 is inside `resolveClientIp` guarded by `isTrustedProxy` |
+| C: audit chain receipt via AUDIT_SINK_URL | MET | `node --test test/audit-sink.test.js`: 3 tests pass with a real local HTTP listener, planted fault (disable sink POST) shown RED |
+| D: pea-verifier relay-live on reference install | DEFERRED | Blocked on T1.06 (signed installer and reference install). Plan item 3 states: after T1.06 has a live install and T1.17 has landed, add `pea_verifier relay-live`. T1.17 has landed (PR #11); T1.06 has not been scheduled yet. The check is written, not run: it imports nothing from nhe-relay and runs the allow/deny grant case, the cross-employee 403 case, and the chain-head read-back. |
+
+Check D is not a gap in this task. It is an explicit deferral: the plan assigns it to a
+later task (T1.06) whose predecessor (the signed installer and reference install) does not
+exist yet. The milestone exit criteria that require the reference install (signed installer,
+end-to-end agent provisioning through 10 pipeline steps, independent verifier on reference
+install) are milestone-level, not T1.00-level. T1.00 delivers checks A, B and C; D waits for
+T1.06.
+
 ## Tool-call extension scope
 
 The relay today has no tool use: a turn is one bounded answer, no model-initiated actions.
@@ -225,16 +280,21 @@ is Tiresias's decision API (W4), not the relay.
 ## Files changed
 
 - `src/local-limiter.js` (new): in-process limiter for Node deployments
-- `host/server.js` (new): Node HTTP server entry point
-- `test/server.test.js` (new): 7 tests for the Node server
+- `host/server.js` (new): Node HTTP server entry point with TRUSTED_PROXIES support
+- `test/server.test.js` (new): 15 tests for the Node server (7 original + 8 trusted-proxy)
 - `test/isolation.test.js` (new): 7 tests for multi-employee isolation
 - `test/audit-chain.test.js` (new): 4 tests for receipt audit chain
+- `test/audit-sink.test.js` (new): 3 tests for AUDIT_SINK_URL receipt delivery
+- `src/harness/mcp-server.js` (modified): receiptFor posts to AUDIT_SINK_URL, refuses non-read tools on delivery failure
 - `docs/spike-t1.00.md` (new): this report
 
 ## How to re-check
 
 ```bash
-node --test                                    # 203 tests, 0 failures
+node --test                                    # 514 tests, 0 failures
+node --test test/server.test.js                # 15 tests (check A)
+grep -n x-forwarded-for host/server.js         # header read only inside isTrustedProxy (check B)
+node --test test/audit-sink.test.js             # 3 tests with real HTTP listener (check C)
 node host/server.js                             # starts on 127.0.0.1:8787
 curl http://127.0.0.1:8787/health              # {"ok":true,"service":"nhe-relay",...}
 ```
