@@ -32,4 +32,6 @@ ENV RELAY_ENABLED=no
 
 EXPOSE 8787
 
+USER node
+
 CMD ["node", "host/server.js"]
