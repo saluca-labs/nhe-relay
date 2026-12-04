@@ -1,0 +1,210 @@
+{
+  "contract": "tiresias.enterprise.approval/v1",
+  "description": "Golden request/response pairs for tiresias.enterprise.approval/v1. The relay (nhe-relay T1.16) creates a proposal at the approval channel when Tiresias grades a call supervised. Each case describes what the relay sends and what the approval channel returns. caller_must: create_proposal (the relay records the pending id and does not run the call), refuse (the relay refuses, the call does not run). The signed_approval cases describe the token the approval channel issues after a human decides; the relay verifies the signature and checks the tool and arguments match before proceeding.",
+  "setup": {
+    "signing_key": "test-approval-signing-key",
+    "approval_id": "apr_0123456789abcdef"
+  },
+  "cases": [
+    {
+      "name": "supervised_creates_proposal",
+      "caller_must": "create_proposal",
+      "request": {
+        "headers": {
+          "Authorization": "Bearer {credential:acme}"
+        },
+        "body": {
+          "contract": "tiresias.enterprise.approval/v1",
+          "agent": "acme",
+          "acting_as": "agent-007",
+          "tool": {
+            "name": "soul.memory_write",
+            "arguments": {
+              "content": "hello"
+            }
+          },
+          "entity_id": "agent-emp-001"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "contract": "tiresias.enterprise.approval/v1",
+          "approval_id": "apr_0123456789abcdef",
+          "status": "pending"
+        }
+      }
+    },
+    {
+      "name": "approval_channel_unreachable",
+      "caller_must": "refuse",
+      "request": null,
+      "expect": {
+        "transport_error": true
+      }
+    },
+    {
+      "name": "approval_channel_non_200",
+      "caller_must": "refuse",
+      "request": {
+        "headers": {
+          "Authorization": "Bearer {credential:acme}"
+        },
+        "body": {
+          "contract": "tiresias.enterprise.approval/v1",
+          "agent": "acme",
+          "tool": {
+            "name": "soul.memory_write",
+            "arguments": {}
+          },
+          "entity_id": "agent-emp-001"
+        }
+      },
+      "expect": {
+        "status": 503,
+        "body": {
+          "contract": "tiresias.enterprise.approval/v1",
+          "error": "approval_disabled"
+        }
+      }
+    },
+    {
+      "name": "approval_channel_wrong_contract",
+      "caller_must": "refuse",
+      "request": {
+        "headers": {
+          "Authorization": "Bearer {credential:acme}"
+        },
+        "body": {
+          "contract": "tiresias.enterprise.approval/v1",
+          "agent": "acme",
+          "tool": {
+            "name": "soul.memory_write",
+            "arguments": {}
+          },
+          "entity_id": "agent-emp-001"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "contract": "tiresias.enterprise.decision/v2",
+          "approval_id": "apr_0123456789abcdef",
+          "status": "pending"
+        }
+      }
+    },
+    {
+      "name": "signed_approval_approve",
+      "caller_must": "proceed",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "PLACEHOLDER"
+      },
+      "note": "The signature is HMAC-SHA-256 over canonical({kind, v, approval_id, decision, tool, entity_id, ts}) with the setup signing key. The relay verifies it and checks the tool and arguments match the call."
+    },
+    {
+      "name": "signed_approval_deny",
+      "caller_must": "refuse",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "deny",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "PLACEHOLDER"
+      }
+    },
+    {
+      "name": "signed_approval_wrong_tool",
+      "caller_must": "refuse",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_search",
+          "arguments": {
+            "query": "different"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "PLACEHOLDER"
+      },
+      "note": "The approval names a different tool than the call. The relay must refuse."
+    },
+    {
+      "name": "signed_approval_wrong_args",
+      "caller_must": "refuse",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "tampered"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "PLACEHOLDER"
+      },
+      "note": "The approval names the same tool but different arguments. The relay must refuse (the approval is bound to the call)."
+    },
+    {
+      "name": "signed_approval_bad_signature",
+      "caller_must": "refuse",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "signed_approval_expired",
+      "caller_must": "refuse",
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-001",
+        "ts": 1700000000,
+        "signature": "PLACEHOLDER"
+      },
+      "note": "The ts is outside the approval TTL. The relay must refuse and a retry gets a new approval id."
+    }
+  ]
+}

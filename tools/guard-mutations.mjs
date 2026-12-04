@@ -60,6 +60,14 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  { name: "T1.16 A1: supervised call proceeds without approval", file: "src/harness/mcp-server.js", from: 'if (supervised) {', to: 'if (false) {' },
+  { name: "T1.16 A2: approval tool binding removed", file: "src/harness/approval-channel.js", from: 'if (typeof apTool !== "object" || apTool === null || apTool.name !== toolName)', to: 'if (false)' },
+  { name: "T1.16 A3: approval args binding removed", file: "src/harness/approval-channel.js", from: 'if (apArgsCanon !== callArgsCanon)', to: 'if (false)' },
+  { name: "T1.16 A4: approval signature check removed", file: "src/harness/approval-channel.js", from: 'const valid = await hmacVerify(signingKey, msg, sig);', to: 'const valid = true;' },
+  { name: "T1.16 A5: deny treated as approve", file: "src/harness/approval-channel.js", from: 'if (decision !== "approve")\n    return { ok: false, reason: "approval_denied" };', to: '' },
+  { name: "T1.16 A6: expiry check removed", file: "src/harness/approval-channel.js", from: 'if (ts < nowSec - APPROVAL_TTL_SEC)\n    return { ok: false, reason: "approval_expired" };', to: '' },
+  { name: "T1.16 A7: unreachable approval channel proceeds", file: "src/harness/approval-channel.js", from: 'return { ok: false, reason: "approval_channel_unreachable" };', to: 'return { ok: true, approval_id: "apr_deadbeefdeadbeef", reason: "supervised" };' },
+  { name: "T1.16 A8: approval entity binding removed", file: "src/harness/approval-channel.js", from: 'if (approval.entity_id !== identity.entityId)\n    return { ok: false, reason: "approval_entity_mismatch" };', to: '' },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted

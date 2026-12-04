@@ -1,0 +1,16 @@
+{
+  "contract": "tiresias.enterprise.approval/v1",
+  "source_repo": "saluca-labs/nhe-relay",
+  "source_commit": "local",
+  "note": "Contract defined in nhe-relay for T1.16. The approval channel (tiresias-app-proxy) implements the server side. The golden cases are generated alongside the schema.",
+  "files": {
+    "v1/schema.json": {
+      "source_path": "contracts/enterprise-approval/v1/schema.json",
+      "sha256": "258101ddf4fd88133bc2865e777247ccf4543ecc1e4e70e965844a8b18026503"
+    },
+    "v1/golden.json": {
+      "source_path": "contracts/enterprise-approval/v1/golden.json",
+      "sha256": "36d6711233437e361c35c1dbd2d9aeb25d77b2e2ea618b685b46d5877b55faf6"
+    }
+  }
+}

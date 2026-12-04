@@ -52,6 +52,7 @@ function harnessConfig(over = {}) {
     soul: { url: "https://soul-svc.test/mcp", secret: "SOUL_KEY", timeout_ms: 2000 },
     knowledge: { url: "https://kb.test/mcp", secret: "KB_KEY", timeout_ms: 2000, k: 3 },
     tiresias: { url: "https://tiresias.test/api", secret: "TIRESIAS_KEY", agent: "acme", timeout_ms: 1000 },
+    approval: { url: "https://tiresias.test/cp/enterprise/approval", secret: "TIRESIAS_KEY", signing_key: "APPROVAL_SIGNING_KEY", agent: "acme", timeout_ms: 1000 },
     ...over
   });
 }
@@ -65,6 +66,7 @@ function testEnv(over = {}) {
     SOUL_KEY: "soul-secret",
     KB_KEY: "kb-secret",
     TIRESIAS_KEY: TEST_RELAY_CREDENTIAL,
+    APPROVAL_SIGNING_KEY: "test-approval-signing-key",
     ...over
   };
 }
