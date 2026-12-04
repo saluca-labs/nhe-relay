@@ -22,7 +22,7 @@ import { keyedId, issueReceipt } from "../chain.js";
 import { createWalkthrough } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
-import { createProposal, verifyApproval, APPROVAL_CONTRACT } from "./approval-channel.js";
+import { createProposal, verifyApproval, redeemApproval, APPROVAL_CONTRACT } from "./approval-channel.js";
 
 const SERVER_INFO = { name: "nhe-relay", version: "0.1.0" };
 const SERVER_CAPS = { tools: { listChanged: false } };
@@ -225,7 +225,17 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
     return { status: 200, body: { jsonrpc: "2.0", id, error: { code: -32602, message: "invalid_params" } } };
   }
   const toolName = params.name;
-  const args = params.arguments ?? {};
+  const rawArgs = params.arguments ?? {};
+  // A caller may bring a signed _approval from an earlier proposal. It is taken out of the
+  // arguments here, before anything else sees them: Tiresias, the approval channel and the
+  // backend only ever see the real tool arguments, never the token.
+  const hasApproval = typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs) && Object.hasOwn(rawArgs, "_approval");
+  const callerApproval = hasApproval ? rawArgs._approval : undefined;
+  let args = rawArgs;
+  if (hasApproval) {
+    args = { ...rawArgs };
+    delete args._approval;
+  }
   const tool = findTool(toolName);
   if (!tool) {
     return { status: 200, body: { jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${toolName}` } } };
@@ -238,18 +248,20 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
 
     if (supervised) {
       // The caller may bring a signed _approval from a previous proposal. If present, verify it
-      // and proceed only when it is a valid approval for THIS exact tool and arguments. If absent,
-      // create a proposal at the approval channel and return the pending id; the call does not run.
-      const callerApproval = args && typeof args === "object" && !Array.isArray(args) ? args._approval : undefined;
-      if (callerApproval !== undefined) {
-        // Strip _approval from the arguments before verifying and dispatching.
-        const cleanArgs = { ...args };
-        delete cleanArgs._approval;
-        const verified = await verifyApproval(env, harness, identity, toolName, cleanArgs, callerApproval, deps.now ? deps.now() : Date.now());
+      // and proceed only when it is a valid approval for THIS exact tool and arguments, redeemed
+      // here for the first time. If absent, create a proposal at the approval channel and return
+      // the pending id; the call does not run.
+      if (hasApproval) {
+        const cleanArgs = args;
+        let verified = await verifyApproval(env, harness, identity, toolName, cleanArgs, callerApproval, deps.now ? deps.now() : Date.now());
+        if (!verified.ok && verified.reason === "approval_denied") {
+          // A verified deny burns its approval id: nothing can later run under that id.
+          const burned = await redeemApproval(deps, callerApproval);
+          if (!burned.ok && burned.reason !== "approval_already_used") verified = { ok: false, reason: `approval_denied, ${burned.reason}` };
+        }
         if (verified.ok) {
-          // The approval is valid and bound to this call. Proceed to the grant check and dispatch
-          // with the clean (stripped) arguments, so the backend never sees _approval.
-          const grantReceipt = await receiptFor(env, deps, identity, toolName, "approved");
+          // The approval is valid and bound to this call. Grant check, then redeem (run once),
+          // then dispatch with the clean arguments, so the backend never sees _approval.
           const emp = findEmployee(harness, identity.employeeId);
           if (!emp || !hasGrant(emp.grants, toolName)) {
             const receipt = await receiptFor(env, deps, identity, toolName, "denied");
@@ -258,6 +270,19 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
               body: {
                 jsonrpc: "2.0", id,
                 result: { isError: true, content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }], _meta: { receipt } }
+              }
+            };
+          }
+          // Run once: the first redemption of this approval id wins; a replay of the same signed
+          // approval, or a counter store that cannot answer, is refused and the call is not run.
+          const redeemed = await redeemApproval(deps, callerApproval);
+          if (!redeemed.ok) {
+            const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+            return {
+              status: 200,
+              body: {
+                jsonrpc: "2.0", id,
+                result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${redeemed.reason}. The call was not run.` }], _meta: { receipt } }
               }
             };
           }

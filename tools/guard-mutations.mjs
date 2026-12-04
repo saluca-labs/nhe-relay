@@ -68,6 +68,15 @@ const MUTANTS = [
   { name: "T1.16 A6: expiry check removed", file: "src/harness/approval-channel.js", from: 'if (ts < nowSec - APPROVAL_TTL_SEC)\n    return { ok: false, reason: "approval_expired" };', to: '' },
   { name: "T1.16 A7: unreachable approval channel proceeds", file: "src/harness/approval-channel.js", from: 'return { ok: false, reason: "approval_channel_unreachable" };', to: 'return { ok: true, approval_id: "apr_deadbeefdeadbeef", reason: "supervised" };' },
   { name: "T1.16 A8: approval entity binding removed", file: "src/harness/approval-channel.js", from: 'if (approval.entity_id !== identity.entityId)\n    return { ok: false, reason: "approval_entity_mismatch" };', to: '' },
+  { name: "T1.16 A9: approval not redeemed (replay inside the TTL runs again)", file: "src/harness/mcp-server.js", from: "const redeemed = await redeemApproval(deps, callerApproval);", to: "const redeemed = { ok: true };" },
+  { name: "T1.16 A10: a verified deny does not burn its approval id", file: "src/harness/mcp-server.js", from: "const burned = await redeemApproval(deps, callerApproval);", to: "const burned = { ok: true };" },
+  { name: "T1.16 A11: no run-once counter store proceeds", file: "src/harness/approval-channel.js", from: 'if (typeof deps?.take !== "function")\n    return { ok: false, reason: "approval_run_once_unavailable" };', to: 'if (typeof deps?.take !== "function")\n    return { ok: true };' },
+  { name: "T1.16 A12: run-once counter store unreachable proceeds", file: "src/harness/approval-channel.js", from: '} catch {\n    return { ok: false, reason: "approval_run_once_unavailable" };\n  }\n  if (taken', to: '} catch {\n    return { ok: true };\n  }\n  if (taken' },
+  { name: "T1.16 A13: run-once window may split the approval validity span", file: "src/harness/approval-channel.js", from: "if (Math.floor(lo / w) === Math.floor(hi / w))", to: "if (true)" },
+  { name: "T1.16 A14: fixed proposal nonce (a retry folds into the old approval id)", file: "src/harness/approval-channel.js", from: "proposal_nonce: proposalNonce()", to: 'proposal_nonce: "0".repeat(32)' },
+  { name: "T1.16 A15: Worker entry does not give /mcp the run-once store", file: "src/index.js", from: "take: deps.take,", to: "" },
+  { name: "T1.16 A16: signed _approval token left in the forwarded arguments", file: "src/harness/mcp-server.js", from: "delete args._approval;", to: "" },
+  { name: "T1.16 A17: relay signed-message format drifts from the golden contract", file: "src/harness/approval-channel.js", from: "kind: APPROVAL_KIND,", to: 'kind: "nhe-relay/approval2",' },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted

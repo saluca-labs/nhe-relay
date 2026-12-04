@@ -13,11 +13,22 @@
 // _approval) creates a fresh proposal with a new approval id. The approval channel unreachable is
 // a refusal, never a pass (cannot tell is never a pass).
 //
-// The relay stores nothing. The caller holds the pending id and, after the human decides, the
-// signed approval token. The relay verifies the signature with a shared HMAC key (configured as
-// an env var, read at call time, never logged).
+// The caller holds the pending id and, after the human decides, the signed approval token. The
+// relay verifies the signature with a shared HMAC key (configured as an env var, read at call
+// time, never logged).
+//
+// Run once (ADP-6): a verified approval is REDEEMED before the call runs, in the relay's strongly
+// consistent counter store (the limiter Durable Object, or the in-process limiter on a self-hosted
+// relay), with a limit of 1 per approval id. A second presentation of the same signed approval
+// inside its TTL finds the id already used and is refused. A verified deny burns the id the same
+// way. The store unreachable is a refusal, never a run.
+//
+// New id on retry (ADP-6): every proposal carries a fresh random proposal_nonce. The approval
+// channel is idempotent on that nonce (a network retry of the SAME proposal gets the same id) and
+// issues a new approval id for every new nonce, so a retry after a deny or an expiry is a new
+// proposal with a new approval id.
 
-import { canonical, fromHex } from "../chain.js";
+import { canonical, fromHex, toHex } from "../chain.js";
 
 const enc = new TextEncoder();
 
@@ -27,7 +38,14 @@ const APPROVAL_V = 1;
 const APPROVAL_ID_RE = /^apr_[0-9a-f]{16}$/;
 
 /** Maximum age of a signed approval, in seconds. An older approval is expired and refused. */
-const APPROVAL_TTL_SEC = 600;
+export const APPROVAL_TTL_SEC = 600;
+/** Clock skew allowed for an approval ts in the future, in seconds. */
+export const APPROVAL_SKEW_SEC = 60;
+
+/** A fresh random nonce for one proposal: 16 random bytes as 32 lowercase hex. */
+export function proposalNonce() {
+  return toHex(crypto.getRandomValues(new Uint8Array(16)));
+}
 
 /**
  * Build the request body for creating a proposal at the approval channel.
@@ -44,7 +62,8 @@ function buildProposalRequest(cfg, identity, toolName, args) {
     agent: cfg.agent,
     acting_as: identity.employeeId,
     tool: { name: toolName, arguments: args && typeof args === "object" && !Array.isArray(args) ? args : {} },
-    entity_id: identity.entityId
+    entity_id: identity.entityId,
+    proposal_nonce: proposalNonce()
   };
   if (typeof cfg.site === "string" && cfg.site) body.site = cfg.site;
   return body;
@@ -146,7 +165,7 @@ export async function verifyApproval(env, harness, identity, toolName, args, app
   const nowSec = Math.floor(now / 1000);
   if (ts < nowSec - APPROVAL_TTL_SEC)
     return { ok: false, reason: "approval_expired" };
-  if (ts > nowSec + 60)
+  if (ts > nowSec + APPROVAL_SKEW_SEC)
     return { ok: false, reason: "approval_future" };
   const apTool = approval.tool;
   if (typeof apTool !== "object" || apTool === null || apTool.name !== toolName)
@@ -178,23 +197,53 @@ export async function verifyApproval(env, harness, identity, toolName, args, app
   return { ok: true };
 }
 
+const ONCE_BASE_WINDOW_SEC = 86_400;
+const ONCE_WINDOW_STEP_SEC = 3_600;
+const ONCE_WINDOW_STEPS = 24;
+
 /**
- * Issue a signed approval. This is the approval-channel side of the contract: the approval
- * channel (tiresias-app-proxy) signs a decision with the shared HMAC key. Exposed so the
- * contract test can prove both sides speak the same protocol.
+ * The run-once counter rule for one approval. The counter store keeps fixed windows, so the
+ * window is chosen from the approval ts such that ONE window covers the whole span in which the
+ * approval can verify ([ts - skew, ts + TTL]): a replay can never land in a fresh window. The
+ * window stays under two days so the store's pruning (windows older than two days) never drops
+ * a counter while its approval can still verify. Deterministic in (approval_id, ts), so every
+ * presentation of the same signed approval maps to the same counter.
+ * @param {string} approvalId
+ * @param {number} ts
+ * @returns {{key: string, limit: number, windowSec: number} | null}
  */
-async function issueApproval(signingKey, approvalId, decision, toolName, args, entityId, ts) {
-  const msg = approvalMessage(approvalId, decision, toolName, args, entityId, ts);
-  const key = await crypto.subtle.importKey("raw", enc.encode(signingKey), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sigBuf = await crypto.subtle.sign("HMAC", key, msg);
-  const sigHex = Array.from(new Uint8Array(sigBuf)).map(b => b.toString(16).padStart(2, "0")).join("");
-  return {
-    contract: APPROVAL_CONTRACT,
-    approval_id: approvalId,
-    decision,
-    tool: { name: toolName, arguments: args },
-    entity_id: entityId,
-    ts,
-    signature: sigHex
-  };
+export function approvalOnceRule(approvalId, ts) {
+  const lo = ts - APPROVAL_SKEW_SEC;
+  const hi = ts + APPROVAL_TTL_SEC;
+  for (let k = 0; k < ONCE_WINDOW_STEPS; k++) {
+    const w = ONCE_BASE_WINDOW_SEC + k * ONCE_WINDOW_STEP_SEC;
+    if (Math.floor(lo / w) === Math.floor(hi / w))
+      return { key: `approval_once:${approvalId}`, limit: 1, windowSec: w };
+  }
+  return null;
+}
+
+/**
+ * Redeem a verified approval: count it once in the strongly consistent counter store. Only the
+ * first redemption of an approval id succeeds; every later one is "approval_already_used". The
+ * store missing, unreachable or unreadable is a refusal (cannot tell is never a pass). Never
+ * throws.
+ * @param {{take?: function}} deps
+ * @param {{approval_id: string, ts: number}} approval - an approval that verifyApproval accepted
+ * @returns {Promise<{ok: true} | {ok: false, reason: string}>}
+ */
+export async function redeemApproval(deps, approval) {
+  if (typeof deps?.take !== "function")
+    return { ok: false, reason: "approval_run_once_unavailable" };
+  const rule = approvalOnceRule(approval.approval_id, approval.ts);
+  if (!rule) return { ok: false, reason: "approval_run_once_unavailable" };
+  let taken;
+  try {
+    taken = await deps.take([rule]);
+  } catch {
+    return { ok: false, reason: "approval_run_once_unavailable" };
+  }
+  if (taken && taken.ok === true) return { ok: true };
+  if (taken && taken.refused === "approval_once") return { ok: false, reason: "approval_already_used" };
+  return { ok: false, reason: "approval_run_once_unavailable" };
 }

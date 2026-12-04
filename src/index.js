@@ -149,6 +149,9 @@ export default {
                 harness: config?.harness ?? null,
                 headers: authOnlyHeaders(request.headers),
                 fetcher: (u, init) => fetch(u, init),
+                // The run-once counter for supervised approvals (T1.16): the same strongly
+                // consistent limiter store, so an approval id redeems once across isolates.
+                take: deps.take,
                 env,
                 now: Date.now,
                 log,

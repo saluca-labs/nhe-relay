@@ -40,9 +40,15 @@
         "contract",
         "agent",
         "tool",
-        "entity_id"
+        "entity_id",
+        "proposal_nonce"
       ],
       "properties": {
+        "proposal_nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "A fresh random nonce per proposal. The approval channel is idempotent on it: the same nonce returns the same approval id (a network retry), a new nonce always gets a new approval id (a retry after deny or expiry, ADP-6)."
+        },
         "contract": {
           "$ref": "#/$defs/contract"
         },

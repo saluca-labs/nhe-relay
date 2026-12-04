@@ -16,6 +16,11 @@ import {
   APPROVAL_CONTRACT
 } from "../src/harness/approval-channel.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
+import { LocalLimiter } from "../src/local-limiter.js";
+import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
+import {
+  redeemApproval, approvalOnceRule, APPROVAL_TTL_SEC, APPROVAL_SKEW_SEC
+} from "../src/harness/approval-channel.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { validate } from "./support/jschema.js";
@@ -93,10 +98,11 @@ function world(tiresiasAnswer, approvalAnswer) {
     }
     return new Response(soulOk, { status: 200, headers: { "content-type": "application/json" } });
   };
-  return { fetcher, calls, backendCalls: () => calls.filter(c => c.url !== TURL && c.url !== AURL) };
+  const limiter = new LocalLimiter();
+  return { fetcher, calls, limiter, take: rules => limiter.take(rules), backendCalls: () => calls.filter(c => c.url !== TURL && c.url !== AURL) };
 }
 async function session(w, harness, e) {
-  const deps = { harness, headers: new Headers(), fetcher: w.fetcher, env: e, now: () => NOW, log: () => {} };
+  const deps = { harness, headers: new Headers(), fetcher: w.fetcher, take: w.take, env: e, now: () => w.now ?? NOW, log: () => {} };
   const login = await handleLogin({ employee_id: "agent-007", credential: "emp-secret" }, e, deps);
   deps.headers = new Headers({ authorization: "Bearer " + login.body.token });
   return { deps, e };
@@ -216,16 +222,17 @@ describe("T1.16: deny, expiry and tampering are refused", () => {
     expect(w.backendCalls().length).toBe(0);
   });
 
-  it("a retry after expiry creates a new proposal", async () => {
+  it("a retry after expiry creates a new proposal (one channel call, no backend call)", async () => {
     const w = world(supervisedDecision);
     const oldTs = NOW_SEC - 601;
     const expired = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", { content: "hello" }, "acme-ent", oldTs);
     const r1 = await mcpCall(w, "soul.memory_write", { content: "hello", _approval: expired });
     expect(r1.body.result.isError).toBe(true);
+    expect(w.calls.filter(c => c.url === AURL).length).toBe(0);
     const r2 = await mcpCall(w, "soul.memory_write", { content: "hello" });
     expect(r2.body.result.isError).toBe(true);
-    expect(r2.body.result._meta.approval_id).toBe(APR_ID);
     expect(w.calls.filter(c => c.url === AURL).length).toBe(1);
+    expect(w.backendCalls().length).toBe(0);
   });
 
   it("an approval for a different tool is refused (bound to the call)", async () => {
@@ -312,11 +319,14 @@ describe("T1.16: contract - approval channel side (reference implementation)", (
     expect(result).toEqual([]);
   });
 
-  it("the proposal request validates against the contract schema", () => {
-    const identity = { employeeId: "agent-007", entityId: "acme-ent" };
-    const req = makeProposalRequest(identity, "soul.memory_write", { content: "hello" });
-    const result = validate(SCHEMA, { $ref: "#/$defs/proposal_request" }, req);
-    expect(result).toEqual([]);
+  it("the proposal request the relay actually sends validates against the contract schema", async () => {
+    const w = world(supervisedDecision);
+    await mcpCall(w, "soul.memory_write", { content: "hello" });
+    const sent = w.calls.find(c => c.url === AURL).body;
+    expect(validate(SCHEMA, { $ref: "#/$defs/proposal_request" }, sent)).toEqual([]);
+    // A hand-built request without the nonce does not: the nonce is part of the contract.
+    const bare = makeProposalRequest({ employeeId: "agent-007", entityId: "acme-ent" }, "soul.memory_write", { content: "hello" });
+    expect(validate(SCHEMA, { $ref: "#/$defs/proposal_request" }, bare).length > 0).toBe(true);
   });
 
   it("the proposal response validates against the contract schema", () => {
@@ -456,5 +466,278 @@ describe("T1.16: planted fault RED checks", () => {
     const approval = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", { content: "hello" }, "other-ent", NOW_SEC);
     const r = await mcpCall(w, "soul.memory_write", { content: "hello", _approval: approval });
     expect(r.body.result.isError).toBe(true);
+  });
+});
+// ---------------------------------------------------------------------------------------------
+// Rework (2026-12-04): the three gaps the C2 audit named.
+// ---------------------------------------------------------------------------------------------
+
+const ID = { employeeId: "agent-007", entityId: "acme-ent" };
+const HELLO = { content: "hello" };
+
+/** A world whose approval channel is the stateful fixture (real ids, idempotent on nonce). */
+function channelWorld(tiresiasAnswer = supervisedDecision) {
+  const channel = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });
+  const w = world(tiresiasAnswer);
+  const base = w.fetcher;
+  w.fetcher = async (url, init) => {
+    if (url === AURL) {
+      w.calls.push({ url, init, body: JSON.parse(init.body) });
+      return channel.handle(init);
+    }
+    return base(url, init);
+  };
+  w.channel = channel;
+  return w;
+}
+const pendingId = r => r.body.result._meta?.approval_id;
+const text = r => r.body.result.content[0].text;
+
+describe("T1.16 ADP-6: an approval runs the call once (rework gap 1: no replay inside the TTL)", () => {
+  it("the same signed approval presented twice runs the call exactly once", async () => {
+    const w = world(supervisedDecision);
+    const approval = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", HELLO, "acme-ent", NOW_SEC);
+    const r1 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(r1.body.result.isError).toBe(false);
+    const r2 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(r2.body.result.isError).toBe(true);
+    expect(text(r2)).toContain("approval_already_used");
+    expect(text(r2)).toContain("The call was not run");
+    expect(w.backendCalls().length).toBe(1);
+  });
+
+  it("a replay late in the TTL (599 s after the decision) is still refused", async () => {
+    const w = world(supervisedDecision);
+    const approval = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", HELLO, "acme-ent", NOW_SEC);
+    const r1 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(r1.body.result.isError).toBe(false);
+    w.now = NOW + 599_000;
+    const r2 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(text(r2)).toContain("approval_already_used");
+    expect(w.backendCalls().length).toBe(1);
+  });
+
+  it("a verified deny burns its approval id: an approve signed later for the same id never runs", async () => {
+    const w = world(supervisedDecision);
+    const deny = await signApproval(SIGNING_KEY, APR_ID, "deny", "soul.memory_write", HELLO, "acme-ent", NOW_SEC);
+    const r1 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: deny });
+    expect(text(r1)).toContain("approval_denied");
+    const approve = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", HELLO, "acme-ent", NOW_SEC + 5);
+    const r2 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approve });
+    expect(r2.body.result.isError).toBe(true);
+    expect(text(r2)).toContain("approval_already_used");
+    expect(w.backendCalls().length).toBe(0);
+  });
+
+  it("no run-once counter store: a valid approval is refused, not run", async () => {
+    const w = world(supervisedDecision);
+    w.take = undefined;
+    const approval = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", HELLO, "acme-ent", NOW_SEC);
+    const r = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(r.body.result.isError).toBe(true);
+    expect(text(r)).toContain("approval_run_once_unavailable");
+    expect(w.backendCalls().length).toBe(0);
+  });
+
+  it("counter store unreachable (throws) or unreadable: refused, not run", async () => {
+    for (const take of [async () => { throw new TypeError("fetch failed"); }, async () => ({ ok: false, refused: "counter_unreadable" }), async () => null]) {
+      const w = world(supervisedDecision);
+      w.take = take;
+      const approval = await signApproval(SIGNING_KEY, APR_ID, "approve", "soul.memory_write", HELLO, "acme-ent", NOW_SEC);
+      const r = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+      expect(text(r)).toContain("approval_run_once_unavailable");
+      expect(w.backendCalls().length).toBe(0);
+    }
+  });
+
+  it("redeemApproval: first redemption ok, every later one approval_already_used", async () => {
+    const limiter = new LocalLimiter();
+    const deps = { take: rules => limiter.take(rules) };
+    const a = { approval_id: APR_ID, ts: Math.floor(Date.now() / 1000) };
+    expect(await redeemApproval(deps, a)).toEqual({ ok: true });
+    expect(await redeemApproval(deps, a)).toEqual({ ok: false, reason: "approval_already_used" });
+    expect(await redeemApproval(deps, a)).toEqual({ ok: false, reason: "approval_already_used" });
+    expect(await redeemApproval(deps, { approval_id: "apr_fedcba9876543210", ts: a.ts })).toEqual({ ok: true });
+  });
+
+  it("the run-once window covers the whole span an approval can verify in, and is never pruned while it can", () => {
+    const PRUNE_SEC = 2 * 86_400;
+    const day = 86_400 * 19_675;
+    const tss = [];
+    for (let t = day - 2_000; t <= day + 2_000; t++) tss.push(t);
+    for (let i = 0; i < 2_000; i++) tss.push(1_700_000_000 + Math.floor(Math.random() * 400_000_000));
+    for (const ts of tss) {
+      const rule = approvalOnceRule(APR_ID, ts);
+      if (!rule) throw new Error("no once rule for ts " + ts);
+      const lo = ts - APPROVAL_SKEW_SEC, hi = ts + APPROVAL_TTL_SEC;
+      if (Math.floor(lo / rule.windowSec) !== Math.floor(hi / rule.windowSec)) throw new Error("window splits the validity span at ts " + ts);
+      if (rule.windowSec + APPROVAL_TTL_SEC + APPROVAL_SKEW_SEC >= PRUNE_SEC) throw new Error("window could be pruned while valid at ts " + ts);
+      expect(rule.limit).toBe(1);
+    }
+  });
+
+  it("wiring: the Worker entry gives /mcp the limiter take, so run once holds across isolates", () => {
+    const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+    const mcp = src.slice(src.indexOf("await handleMcp("), src.indexOf("await handleMcp(") + 600);
+    expect(mcp).toContain("take: deps.take");
+  });
+});
+
+describe("T1.16 end to end against the approval channel fixture (rework gap 2: new id on retry, proven)", () => {
+  it("supervised -> exactly one proposal with the real arguments; approve -> runs once", async () => {
+    const w = channelWorld();
+    const args = { content: "hello", topics: ["a", "b"] };
+    const r1 = await mcpCall(w, "soul.memory_write", args);
+    expect(text(r1)).toContain("Approval required");
+    expect(w.channel.proposals.length).toBe(1);
+    expect(w.channel.proposals[0].tool).toEqual({ name: "soul.memory_write", arguments: args });
+    expect(w.channel.proposals[0].entity_id).toBe("acme-ent");
+    expect(w.backendCalls().length).toBe(0);
+    const id1 = pendingId(r1);
+    expect(id1).toBe(w.channel.proposals[0].approval_id);
+    const approval = w.channel.decide(id1, "approve", NOW_SEC);
+    const r2 = await mcpCall(w, "soul.memory_write", { ...args, _approval: approval });
+    expect(r2.body.result.isError).toBe(false);
+    const r3 = await mcpCall(w, "soul.memory_write", { ...args, _approval: approval });
+    expect(text(r3)).toContain("approval_already_used");
+    expect(w.backendCalls().length).toBe(1);
+    expect(w.channel.proposals.length).toBe(1);
+  });
+
+  it("deny -> never runs; the retry gets a NEW approval id, which then runs once", async () => {
+    const w = channelWorld();
+    const r1 = await mcpCall(w, "soul.memory_write", HELLO);
+    const id1 = pendingId(r1);
+    const deny = w.channel.decide(id1, "deny", NOW_SEC);
+    const r2 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: deny });
+    expect(text(r2)).toContain("approval_denied");
+    expect(w.backendCalls().length).toBe(0);
+    const r3 = await mcpCall(w, "soul.memory_write", HELLO);
+    const id2 = pendingId(r3);
+    expect(/^apr_[0-9a-f]{16}$/.test(id2)).toBe(true);
+    expect(id2 === id1).toBe(false);
+    expect(w.channel.proposals.length).toBe(2);
+    const approve = w.channel.decide(id2, "approve", NOW_SEC);
+    const r4 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approve });
+    expect(r4.body.result.isError).toBe(false);
+    expect(w.backendCalls().length).toBe(1);
+  });
+
+  it("expiry -> never runs, nothing runs on the timeout; the retry gets a NEW approval id", async () => {
+    const w = channelWorld();
+    const id1 = pendingId(await mcpCall(w, "soul.memory_write", HELLO));
+    const approval = w.channel.decide(id1, "approve", NOW_SEC);
+    w.now = NOW + (APPROVAL_TTL_SEC + 1) * 1000;
+    const r2 = await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    expect(text(r2)).toContain("approval_expired");
+    expect(w.backendCalls().length).toBe(0);
+    const id2 = pendingId(await mcpCall(w, "soul.memory_write", HELLO));
+    expect(id2 === id1).toBe(false);
+    expect(w.backendCalls().length).toBe(0);
+  });
+
+  it("every proposal carries a fresh 32-hex nonce, so the channel can never fold a retry into the old id", async () => {
+    const w = channelWorld();
+    await mcpCall(w, "soul.memory_write", HELLO);
+    await mcpCall(w, "soul.memory_write", HELLO);
+    const nonces = w.channel.requests.map(b => b.proposal_nonce);
+    expect(nonces.length).toBe(2);
+    for (const n of nonces) expect(/^[0-9a-f]{32}$/.test(n)).toBe(true);
+    expect(nonces[0] === nonces[1]).toBe(false);
+  });
+
+  it("approval channel unreachable -> refused, not run, no proposal, no pending id", async () => {
+    const w = channelWorld();
+    w.channel.setMode("unreachable");
+    const r = await mcpCall(w, "soul.memory_write", HELLO);
+    expect(text(r)).toContain("approval_channel_unreachable");
+    expect(pendingId(r)).toBeUndefined();
+    expect(w.channel.proposals.length).toBe(0);
+    expect(w.backendCalls().length).toBe(0);
+  });
+
+  it("the signed token never leaves the relay: Tiresias and the backend see only the real arguments", async () => {
+    const w = channelWorld();
+    const id1 = pendingId(await mcpCall(w, "soul.memory_write", HELLO));
+    const approval = w.channel.decide(id1, "approve", NOW_SEC);
+    await mcpCall(w, "soul.memory_write", { ...HELLO, _approval: approval });
+    for (const c of w.calls.filter(c => c.url === TURL)) expect(c.body.tool.arguments._approval).toBeUndefined();
+    const backendArgs = w.backendCalls()[0].body.params.arguments;
+    expect(backendArgs._approval).toBeUndefined();
+    expect(backendArgs.content).toBe("hello");
+    expect(w.channel.requests.every(b => b.tool.arguments._approval === undefined)).toBe(true);
+  });
+});
+
+describe("T1.16 golden contract cases executed on both sides (rework gap 3)", () => {
+  const signedCases = GOLDEN.cases.filter(c => c.signed_approval);
+  const proposalCases = GOLDEN.cases.filter(c => c.request);
+  const KEY = GOLDEN.setup.signing_key;
+
+  it("no golden signature is a placeholder, and every case is one of the two kinds", () => {
+    expect(signedCases.length + proposalCases.length).toBe(GOLDEN.cases.length);
+    expect(signedCases.length >= 8).toBe(true);
+    for (const c of signedCases) expect(/^[0-9a-f]{64}$/.test(c.signed_approval.signature)).toBe(true);
+  });
+
+  it("channel side: the fixture signer reproduces every golden signature byte for byte", () => {
+    for (const c of signedCases) {
+      const s = channelSign(KEY, c.signed_approval);
+      if (c.tampered_signature) expect(s.signature === c.signed_approval.signature).toBe(false);
+      else expect(s).toEqual(c.signed_approval);
+    }
+  });
+
+  it("channel side: every golden signed approval and response matches the schema", () => {
+    for (const c of signedCases) expect(validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, c.signed_approval)).toEqual([]);
+    for (const c of proposalCases) {
+      if (c.caller_must === "create_proposal") expect(validate(SCHEMA, { $ref: "#/$defs/proposal_response" }, c.expect.body)).toEqual([]);
+      if (c.expect.status && c.expect.status !== 200) expect(validate(SCHEMA, { $ref: "#/$defs/error" }, c.expect.body)).toEqual([]);
+    }
+  });
+
+  it("relay side: verify and redeem reach caller_must and expect_reason for every signed case", async () => {
+    const harness = cfg();
+    const env = envObj({ APPROVAL_SIGNING_KEY: KEY });
+    for (const c of signedCases) {
+      const limiter = new LocalLimiter();
+      const deps = { take: rules => limiter.take(rules) };
+      const identity = { employeeId: "agent-007", entityId: c.call.entity_id };
+      const v = await verifyApproval(env, harness, identity, c.call.tool.name, c.call.tool.arguments, c.signed_approval, c.verify_at * 1000);
+      if (c.caller_must === "refuse") {
+        expect([c.name, v.ok, v.reason]).toEqual([c.name, false, c.expect_reason]);
+        continue;
+      }
+      expect([c.name, v.ok]).toEqual([c.name, true]);
+      expect([c.name, (await redeemApproval(deps, c.signed_approval)).ok]).toEqual([c.name, true]);
+      if (c.caller_must === "proceed_once")
+        expect([c.name, (await redeemApproval(deps, c.signed_approval)).reason]).toEqual([c.name, c.expect_reason]);
+      else expect(c.caller_must).toBe("proceed");
+    }
+  });
+
+  it("relay side: createProposal sends the golden request and acts on each golden answer as caller_must says", async () => {
+    const harness = cfg();
+    for (const c of proposalCases) {
+      const seen = [];
+      const fetcher = async (url, init) => {
+        seen.push({ url, init, body: JSON.parse(init.body) });
+        if (c.expect.transport_error) throw new TypeError("fetch failed");
+        return Response.json(c.expect.body, { status: c.expect.status });
+      };
+      const deps = { fetcher, env: { TIRESIAS_RELAY_CREDENTIAL: TEST_RELAY_CREDENTIAL } };
+      const want = c.request.body;
+      const identity = { employeeId: want.acting_as, entityId: want.entity_id };
+      const out = await createProposal(deps, harness, identity, want.tool.name, want.tool.arguments);
+      expect(seen.length).toBe(1);
+      expect(seen[0].url).toBe(AURL);
+      expect(seen[0].init.headers.authorization).toBe("Bearer " + TEST_RELAY_CREDENTIAL);
+      const sent = seen[0].body;
+      expect(/^[0-9a-f]{32}$/.test(sent.proposal_nonce)).toBe(true);
+      expect({ ...sent, proposal_nonce: "{nonce}" }).toEqual(want);
+      expect(validate(SCHEMA, { $ref: "#/$defs/proposal_request" }, sent)).toEqual([]);
+      if (c.caller_must === "create_proposal") expect([c.name, out.ok, out.approval_id]).toEqual([c.name, true, c.expect.body.approval_id]);
+      else expect([c.name, out.ok, out.reason]).toEqual([c.name, false, c.expect_reason]);
+    }
   });
 });
