@@ -3,7 +3,8 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Usage: node tools/guard-mutations.mjs [filter]   (exit 1 if any mutant survives or cannot be applied)
+// With a filter, only the mutants whose name contains it run, e.g. `walkthrough` for T3.05.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -64,6 +65,18 @@ const MUTANTS = [
   { name: "SOUL_LOCAL tools forwarded to soul-svc (T2.14)", file: "src/harness/mcp-server.js", from: "if (SOUL_LOCAL.includes(toolName)) {", to: "if (false) {" },
   { name: "backend isError reported as success (T2.14)", file: "src/harness/mcp-server.js", from: "if (result.isError === true) {", to: "if (false) {" },
   { name: "soul /sse url accepted with the http transport (T2.14)", file: "src/harness/config.js", from: 'if (transport !== "sse" && /\\/sse\\/?$/.test(new URL(base.url).pathname))', to: "if (false)" },
+  { name: "walkthrough WT1: no attested evidence no longer forces no_evidence", file: "src/harness/walkthrough.js", from: 'if (evidenceIsEmpty(evidence)) return "no_evidence";', to: "" },
+  { name: "walkthrough WT2: done without a successful turn", file: "src/harness/walkthrough.js", from: 'if (requestedOutcome === "done" && !hasSuccessfulTurn(evidence)) return "no_evidence";', to: "" },
+  { name: "walkthrough WT3: turn receipts taken on the agent's word", file: "src/harness/walkthrough.js", from: "if (!(await verifyTurnReceipt(hmacKey, opts.entityId, v.turnReceipts[i])))", to: "if (false)" },
+  { name: "walkthrough WT4: turn chain head not checked", file: "src/harness/walkthrough.js", from: "if (head !== artifact.chain_head) return false;", to: "" },
+  { name: "walkthrough WT5: walkthrough root not checked", file: "src/harness/walkthrough.js", from: "if (root !== (await walkthroughRoot(artifact.chain_head, digest))) return false;", to: "" },
+  { name: "walkthrough WT6: verify skips the no-evidence invariant", file: "src/harness/walkthrough.js", from: "if (artifact.outcome !== computeOutcome(ev, artifact.outcome)) return false;", to: "" },
+  { name: "walkthrough WT7: stored in a soul-svc that is not local", file: "src/harness/mcp-server.js", from: 'if (!isLocalSoulUrl(cfg.url))\n    throw new Error("walkthrough not stored: soul-svc is not local (sovereignty rule)");', to: "" },
+  { name: "walkthrough WT8: a refused store is reported as made", file: "src/harness/mcp-server.js", from: 'if (stored.isError === true)\n    throw new Error("walkthrough not stored: soul-svc refused the write");', to: "" },
+  { name: "walkthrough WT9: the store is skipped", file: "src/harness/mcp-server.js", from: "const stored = await soulCall(cfg, env, params, deps.fetcher);", to: "const stored = {};" },
+  { name: "walkthrough WT10: workspace cleaned without a verified walkthrough", file: "src/harness/mcp-server.js", from: "if (!(await verifyWalkthrough(hmacKey, w, args.walkthrough_receipt)))", to: "if (false)" },
+  { name: "walkthrough WT11: claims count as evidence", file: "src/harness/walkthrough.js", from: "return receipts.length === 0;", to: "return receipts.length === 0 && !(evidence.files_touched ?? []).length;" },
+  { name: "walkthrough WT12: isDone accepts no_evidence", file: "src/harness/walkthrough.js", from: 'return outcome === "done";', to: 'return outcome === "done" || outcome === "no_evidence";' },
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
@@ -76,8 +89,15 @@ function pattern(from) {
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
+const filter = process.argv[2];
+const selected = filter ? MUTANTS.filter((m) => m.name.includes(filter)) : MUTANTS;
+if (selected.length === 0) {
+  console.log(`no mutant matches ${filter}`);
+  process.exit(1);
+}
+
 let bad = 0;
-for (const m of MUTANTS) {
+for (const m of selected) {
   const orig = readFileSync(m.file, "utf8");
   const re = pattern(m.from);
   if (!re.test(orig)) {
@@ -100,5 +120,5 @@ for (const m of MUTANTS) {
     writeFileSync(m.file, orig);
   }
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
+console.log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
 process.exit(bad === 0 ? 0 : 1);
