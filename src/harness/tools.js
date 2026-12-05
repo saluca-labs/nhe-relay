@@ -88,18 +88,37 @@ export const TOOLS = [
   },
   {
     name: "soul.walkthrough",
-    description: "Submit a task walkthrough artifact with evidence (D21). Every agent task ends with a walkthrough: a summary, files touched, command output, and turn receipt links. The artifact is hashed into the turn chain with an HMAC receipt. A task with no evidence is marked no_evidence and is never reported as done.",
+    description: "End a task with a walkthrough artifact (D21 item 1). Evidence is the turn receipts of this task: cite each tools/call result's _meta.turn ({tool, outcome, ts, receipt}) verbatim; the relay re-verifies every one and refuses the walkthrough if any does not verify. Files touched, command output and screenshots (name and SHA-256) are recorded as claims but never count as evidence on their own. The relay hashes the turns into the task's turn chain, seals the artifact and stores it in the local soul-svc before answering. With no attested evidence the outcome is no_evidence, never done; done needs at least one turn with outcome ok. soul.workspace_clean needs this artifact.",
     inputSchema: {
       type: "object",
       properties: {
         task_id: { type: "string", description: "The task identifier, e.g. T3.05" },
+        session_id: { type: "string", description: "The soul session the artifact is stored under (from soul.session_init)" },
         summary: { type: "string", description: "A summary of what was done" },
-        files_touched: { type: "array", items: { type: "string" }, description: "Paths of files modified or created" },
-        command_output: { type: "string", description: "Test or build output as evidence" },
-        turn_receipts: { type: "array", items: { type: "string" }, description: "HMAC receipt hex strings from tool calls in this task" },
-        requested_outcome: { type: "string", description: "Requested outcome: done, blocked, or no_evidence. Forced to no_evidence when evidence is empty." }
+        turn_receipts: {
+          type: "array",
+          description: "The _meta.turn of each tools/call in this task, in time order",
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string" },
+              outcome: { type: "string" },
+              ts: { type: "integer" },
+              receipt: { type: "string" }
+            },
+            required: ["tool", "outcome", "ts", "receipt"]
+          }
+        },
+        files_touched: { type: "array", items: { type: "string" }, description: "Claim: paths of files modified or created" },
+        command_output: { type: "string", description: "Claim: test or build output" },
+        screenshots: {
+          type: "array",
+          description: "Claim: screenshots by name and SHA-256 of the image bytes",
+          items: { type: "object", properties: { name: { type: "string" }, sha256: { type: "string" } }, required: ["name", "sha256"] }
+        },
+        requested_outcome: { type: "string", description: "done, blocked or no_evidence. Forced to no_evidence without attested evidence." }
       },
-      required: ["task_id", "summary"]
+      required: ["task_id", "session_id", "summary"]
     }
   },
   {
@@ -174,14 +193,16 @@ export const TOOLS = [
   },
   {
     name: "soul.workspace_clean",
-    description: "Clean a workspace on task completion (D21 item 6). Transitions the workspace from active to cleaned. A cleaned workspace cannot be reused or cleaned again. Requires a valid receipt and the requesting identity must match.",
+    description: "Clean a workspace on task completion (D21 item 6). Transitions the workspace from active to cleaned. A cleaned workspace cannot be reused or cleaned again. Requires a valid receipt and the requesting identity must match, and the sealed walkthrough of the same task (D21 item 1) with its receipt: every task ends with a walkthrough.",
     inputSchema: {
       type: "object",
       properties: {
         workspace: { type: "object", description: "The current sealed workspace revision" },
-        receipt: { type: "string", description: "The receipt for the current revision" }
+        receipt: { type: "string", description: "The receipt for the current revision" },
+        walkthrough: { type: "object", description: "The sealed walkthrough artifact of this task, from soul.walkthrough" },
+        walkthrough_receipt: { type: "string", description: "The receipt of that walkthrough" }
       },
-      required: ["workspace", "receipt"]
+      required: ["workspace", "receipt", "walkthrough", "walkthrough_receipt"]
     }
   },
   {

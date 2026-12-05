@@ -583,13 +583,18 @@ describe("MCP integration: workspace tools", () => {
     };
 
     const created = await createWorkspace(HMAC, BASE_OPTS);
+    // Cleaning closes the task, so it needs the task's sealed walkthrough (T3.05, D21 item 1).
+    const { createWalkthrough } = await import("../src/harness/walkthrough.js");
+    const w = await createWalkthrough(HMAC, { employeeId: "emp-001", entityId: "agent-emp-001", task_id: "T3.11", summary: "Workspace task done", ts: 1_700_000_000 });
 
     const r = await mod.handleMcp(
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: {
         name: "soul.workspace_clean",
         arguments: {
           workspace: created.plan,
-          receipt: created.receipt
+          receipt: created.receipt,
+          walkthrough: w.artifact,
+          walkthrough_receipt: w.receipt
         }
       }},
       env,
