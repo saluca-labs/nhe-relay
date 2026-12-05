@@ -2,7 +2,8 @@
 // Copyright 2026 Saluca Labs
 
 // Any server that speaks the OpenAI chat-completions API (vLLM, llama.cpp server, LM Studio,
-// a hosted gateway). base_url is fixed in the config and must be https; the key is optional.
+// a hosted gateway). base_url is fixed in the config and must be https, or plain http to this
+// machine's own loopback address (see LLM_BASE_URL_RE in config.js); the key is optional.
 
 import { ProviderError } from "../types.js";
 import { timedFetch, jsonBody, optionalSecret } from "../http.js";
@@ -32,6 +33,7 @@ export function openAiCompatibleLlm(e) {
                     max_tokens: req.maxOutputTokens,
                     temperature: 0.7,
                     ...(e.jsonMode ? { response_format: { type: "json_object" } } : {}),
+                    ...(e.reasoningEffort ? { reasoning_effort: e.reasoningEffort } : {}),
                 }),
             });
             const text = chatCompletionText(await jsonBody(r));

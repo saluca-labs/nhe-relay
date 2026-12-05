@@ -110,6 +110,13 @@ describe("LLM adapters", () => {
         expect(calls[0].url).toBe("https://llm.test/v1/chat/completions");
         expect(calls[0].init.headers.authorization).toBeUndefined();
         expect(JSON.parse(String(calls[0].init.body)).response_format).toBeUndefined();
+        expect("reasoning_effort" in JSON.parse(String(calls[0].init.body))).toBe(false);
+    });
+    it("openai-compatible sends reasoning_effort only when the config sets it", async () => {
+        const { fetcher, calls } = mock(() => json({ choices: [{ message: { content: "ok" } }] }));
+        const p = openAiCompatibleLlm({ id: "c", kind: "openai-compatible", model: "m", timeoutMs: 2000, price: flat, baseUrl: "http://127.0.0.1:11434/v1", jsonMode: true, reasoningEffort: "none" });
+        expect(await p.complete(REQ, ctx(fetcher, {}))).toBe("ok");
+        expect(JSON.parse(String(calls[0].init.body)).reasoning_effort).toBe("none");
     });
     it("workers-ai runs the model through the binding and reads response", async () => {
         const seen = [];

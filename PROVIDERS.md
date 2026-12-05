@@ -4,7 +4,14 @@ Providers are listed in `relay.config.js` under `llm`, `stt` and `tts`, in fallb
 Every entry has an `id` (lowercase, unique in its list), a `kind`, a `price` (required, see
 [COSTS.md](COSTS.md)) and an optional `timeout_ms` (default 4000, at most 15000). A key is
 never written in the config: `secret` names a Worker secret, which you set with
-`node tools/deploy.mjs secret <NAME>`. URLs must be https, with no query string.
+`node tools/deploy.mjs secret <NAME>`. URLs must be https, with no query string. One exception:
+an `openai-compatible` LLM `base_url` may be plain http to the relay's own machine, spelled exactly
+`127.0.0.1`, `localhost` or `[::1]`, for a local model server when you run the relay with Node. That
+traffic never leaves the machine. A deployed Worker's loopback is not your machine: expect that
+provider to fail and the turn to fall back (not tested live). A thinking model served through
+Ollama's `/v1` thinks by default: measured 2026-12-05, a 2B thinking model took 46 s for one short
+reply, well past the 15 s provider ceiling. Set `"reasoning_effort": "none"` on that provider to
+turn thinking off.
 
 A provider whose secret is missing is skipped, never called without its key. A config with an
 unknown field, an unknown kind, a missing price or a malformed URL does not load, and a relay
@@ -47,7 +54,7 @@ to the next provider; if none parses, the turn is `output_shape`.
 | `ollama-cloud` | `model`, `secret` | `https://ollama.com/api/chat`, JSON format, thinking off. |
 | `openrouter` | `model`, `secret`, `free_only` (default true) | With `free_only`, a model id that does not end in `:free` is refused before any request. |
 | `anthropic` | `model` (default `claude-opus-5-5`), `secret`, `effort` (default `low`), `max_tokens` (default 2048), `fallbacks` (default true) | The Messages API over plain HTTP (`x-api-key`, `anthropic-version: 2026-10-21`), no SDK and no retries. Thinking cannot be disabled on this model family, so depth is set with `effort` and `max_tokens` leaves room for it. A `refusal` stop reason is an error, never a reply. With `fallbacks`, the request opts into the server-side fallback (`fallbacks: "default"`), which lets the API retry a declined request on another model within the same call. |
-| `openai-compatible` | `base_url`, `model`, `secret` (optional), `json_mode` (default true) | `POST {base_url}/chat/completions`. vLLM, llama.cpp server, LM Studio behind TLS, or a hosted gateway. |
+| `openai-compatible` | `base_url`, `model`, `secret` (optional), `json_mode` (default true), `reasoning_effort` (optional) | `POST {base_url}/chat/completions`. `reasoning_effort` is `none`, `minimal`, `low`, `medium` or `high`, sent as is when set and absent when not. vLLM, llama.cpp server, LM Studio or Ollama (`http://127.0.0.1:11434/v1`) on the relay's own machine, any of them elsewhere behind TLS, or a hosted gateway. |
 
 ## Speech to text
 

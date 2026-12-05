@@ -6,8 +6,9 @@
 // secret (for example "ANTHROPIC_API_KEY") and the adapter reads it at call time.
 //
 // The whole file is validated at load. Any unknown field, unknown kind, missing price, non-https
-// URL or out-of-range number fails the load, and a failed load refuses every call
-// ("config_unreadable"): a half-read config is unknown, and unknown is a refusal.
+// URL (an LLM base_url may also be plain http to loopback, see LLM_BASE_URL_RE) or out-of-range
+// number fails the load, and a failed load refuses every call ("config_unreadable"): a half-read
+// config is unknown, and unknown is a refusal.
 
 import { LIMITS } from "./limits.js";
 import { loadHarnessConfig } from "./harness/config.js";
@@ -68,6 +69,12 @@ const SECRET_RE = /^[A-Z][A-Z0-9_]{2,63}$/;
 const MODEL_RE = /^[A-Za-z0-9@][A-Za-z0-9@._:/-]{0,127}$/;
 const VOICE_RE = /^[A-Za-z0-9][A-Za-z0-9 _.:()-]{0,63}$/;
 const HTTPS_RE = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~%/-]*)?$/;
+// An LLM base_url may also be plain http to the machine the relay runs on, and only there:
+// 127.0.0.1, localhost or [::1], spelled exactly. That traffic never leaves the machine, and it
+// lets a Node-hosted relay use a local model server (Ollama, llama.cpp, LM Studio). A deployed
+// Worker's loopback is not your machine; expect the call to fail and the turn to fall back (not
+// tested live). Speech, policy, knowledge and receipt URLs stay https.
+const LLM_BASE_URL_RE = /^(?:https:\/\/[a-z0-9.-]+|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]))(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~%/-]*)?$/;
 const REGION_RE = /^[a-z0-9]{3,32}$/;
 function nonNegative(v) {
     return typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 10_000;
@@ -128,13 +135,16 @@ function llmEntry(raw, i) {
             });
         }
         case "openai-compatible":
-            only(o, [...common, "base_url", "secret", "json_mode"], where);
+            only(o, [...common, "base_url", "secret", "json_mode", "reasoning_effort"], where);
             return openAiCompatibleLlm({
                 kind,
                 ...base(o, where, "tokens"),
-                baseUrl: str(o, "base_url", where, HTTPS_RE),
+                baseUrl: str(o, "base_url", where, LLM_BASE_URL_RE),
                 secret: str(o, "secret", where, SECRET_RE, false),
                 jsonMode: bool(o, "json_mode", where, true),
+                // Sent as is when set, absent when not. "none" lets a thinking model on Ollama's /v1
+                // answer without thinking, which it otherwise does by default.
+                reasoningEffort: str(o, "reasoning_effort", where, /^(none|minimal|low|medium|high)$/, false),
             });
         default:
             fail(where, `unknown llm kind ${kind}`);

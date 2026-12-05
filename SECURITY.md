@@ -56,7 +56,9 @@ a time and expects a failing test for each.
   browser. Anyone can call it from a script; the limits are what bound that.
 - **Self-hosted endpoints are only as safe as you make them.** A `whisper-http`, `http` TTS,
   `openai-compatible`, `mcp` or receipt sink URL is called with whatever secret you give it.
-  Use TLS and a dedicated key.
+  Use TLS and a dedicated key. The one plain-http address the config accepts is an
+  `openai-compatible` LLM on the relay's own machine (`127.0.0.1`, `localhost`, `[::1]`); anything
+  that can run code on that machine can already read the relay's traffic.
 
 ## Supply chain
 

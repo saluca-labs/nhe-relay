@@ -49,6 +49,65 @@ describe("relay.config.js", () => {
     for (const [what, over] of refused) {
         it(`refuses ${what}`, () => expect(() => loadConfig(rawConfig(over))).toThrow());
     }
+    // A model on the same machine as a Node-hosted relay (Ollama, llama.cpp server, LM Studio): the
+    // traffic never leaves the machine, so plain http is allowed for the three loopback names only.
+    const llmAt = (base_url) => ({ llm: [{ id: "a", kind: "openai-compatible", base_url, model: "m", price: { flat: true } }] });
+    // reasoning_effort: lets a thinking model on a local server (Ollama's /v1) answer without thinking.
+    const withEffort = (reasoning_effort) => ({ llm: [{ id: "a", kind: "openai-compatible", base_url: "http://127.0.0.1:11434/v1", model: "m", reasoning_effort, price: { flat: true } }] });
+    it("an openai-compatible LLM sends reasoning_effort only when the config sets it", async () => {
+        const bodies = [];
+        const fetcher = async (_url, init) => {
+            bodies.push(JSON.parse(String(init.body)));
+            return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200, headers: { "content-type": "application/json" } });
+        };
+        const req = { system: "s", user: "u", maxOutputTokens: 50 };
+        const ctx = { env: {}, fetcher, timeoutMs: 2_000 };
+        await loadConfig(rawConfig(withEffort("none"))).llm[0].complete(req, ctx);
+        await loadConfig(rawConfig(llmAt("http://127.0.0.1:11434/v1"))).llm[0].complete(req, ctx);
+        expect(bodies[0].reasoning_effort).toBe("none");
+        expect("reasoning_effort" in bodies[1]).toBe(false);
+        for (const e of ["minimal", "low", "medium", "high"])
+            expect(() => loadConfig(rawConfig(withEffort(e)))).not.toThrow();
+    });
+    for (const bad of ["max", "", "None", 0, true, "none; drop"]) {
+        it(`refuses reasoning_effort ${JSON.stringify(bad)}`, () => expect(() => loadConfig(rawConfig(withEffort(bad)))).toThrow());
+    }
+    it("accepts plain http to a loopback address for an LLM base_url", () => {
+        for (const url of ["http://127.0.0.1:11434/v1", "http://localhost:11434/v1", "http://[::1]:11434/v1", "http://localhost/v1"])
+            expect(loadConfig(rawConfig(llmAt(url))).llm[0].kind).toBe("openai-compatible");
+    });
+    const notLoopback = [
+        "http://198.51.100.7:11434/v1",
+        "http://203.0.113.9/v1",
+        "http://127.0.0.2:11434/v1",
+        "http://0.0.0.0:11434/v1",
+        "http://localhost.evil.example/v1",
+        "http://127.0.0.1.evil.example/v1",
+        "http://localhost@evil.example/v1",
+        "http://127.0.0.1:11434@evil.example/v1",
+        "http://[::1].evil.example/v1",
+        "http://LOCALHOST:11434/v1",
+        "http://127.0.0.1:11434/v1?key=abc",
+    ];
+    for (const url of notLoopback) {
+        it(`refuses a plain-http model address that is not plain loopback: ${url}`, () => {
+            expect(() => loadConfig(rawConfig(llmAt(url)))).toThrow();
+        });
+    }
+    // Each entry loads with an https URL, so a throw with the loopback URL is the scheme rule, not a typo.
+    const otherUrls = [
+        ["openai-compatible speech-to-text", (u) => ({ stt: [{ id: "s", kind: "openai-compatible", base_url: u, model: "m", price: { flat: true } }] })],
+        ["whisper-http speech-to-text", (u) => ({ stt: [{ id: "s", kind: "whisper-http", url: u, price: { flat: true } }] })],
+        ["http text-to-speech", (u) => ({ tts: [{ id: "t", kind: "http", url: u, shape: "piper", price: { flat: true } }] })],
+        ["a tiresias policy", (u) => ({ policy: { kind: "tiresias", url: u } })],
+        ["an http receipt sink", (u) => ({ receipts: { kind: "http", url: u } })],
+    ];
+    for (const [what, at] of otherUrls) {
+        it(`keeps https required for ${what}: loopback plain http is for LLM base_url only`, () => {
+            expect(() => loadConfig(rawConfig(at("https://svc.example/x")))).not.toThrow();
+            expect(() => loadConfig(rawConfig(at("http://127.0.0.1:9000/x")))).toThrow();
+        });
+    }
     it("a config that fails to load leaves the relay refusing, with the reason kept for the log", () => {
         const r = currentConfig(rawConfig({ llm: [] }));
         expect(r.config).toBeNull();
