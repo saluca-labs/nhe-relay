@@ -61,6 +61,7 @@ const MUTANTS = [
   { name: "soul argument rename dropped (T2.14)", file: "src/harness/tools.js", from: "out[Object.hasOwn(m.rename, k) ? m.rename[k] : k] = v;", to: "out[k] = v;" },
   { name: "soul SSE transport ignored (T2.14)", file: "src/harness/mcp-server.js", from: 'const msg = cfg.transport === "sse"', to: "const msg = false" },
   { name: "soul SSE endpoint origin check removed (T2.14)", file: "src/harness/mcp-server.js", from: 'if (endpoint.origin !== new URL(cfg.url).origin) throw new Error("soul MCP endpoint is on another origin");', to: "" },
+  { name: "SOUL_LOCAL tools forwarded to soul-svc (T2.14)", file: "src/harness/mcp-server.js", from: "if (SOUL_LOCAL.includes(toolName)) {", to: "if (false) {" },
   { name: "backend isError reported as success (T2.14)", file: "src/harness/mcp-server.js", from: "if (result.isError === true) {", to: "if (false) {" },
   { name: "soul /sse url accepted with the http transport (T2.14)", file: "src/harness/config.js", from: 'if (transport !== "sse" && /\\/sse\\/?$/.test(new URL(base.url).pathname))', to: "if (false)" },
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },

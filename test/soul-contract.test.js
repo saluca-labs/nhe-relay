@@ -149,6 +149,19 @@ describe("relay to soul-svc over the SSE transport", () => {
     expect(soulCalls(soul.seen)).toEqual([{ name: "soul_session_init", arguments: { session_id: "s-1", persona: "atom" } }]);
   });
 
+  it("every SOUL_LOCAL tool is handled in the relay and never reaches soul-svc", async () => {
+    expect(SOUL_LOCAL.length).toBe(6);
+    for (const relay of SOUL_LOCAL) {
+      const soul = fakeSoul();
+      const r = await call(relay, {}, soul);
+      expect(soul.seen.gets.length, relay).toBe(0);
+      expect(soul.seen.posts.length, relay).toBe(0);
+      const text = r.content?.[0]?.text ?? "";
+      expect(text, relay).not.toContain("no soul-svc mapping");
+      expect(text, relay).not.toContain("no local handler");
+    }
+  });
+
   it("every forwarded tool is answered by the fake soul-svc without an unknown-tool refusal", async () => {
     const args = { "soul.session_init": { session_id: "s" }, "soul.memory_search": { query: "q" }, "soul.memory_write": { session_id: "s", content: "c" }, "soul.identity": {} };
     for (const relay of Object.keys(SOUL_FORWARD)) {

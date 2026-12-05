@@ -14,7 +14,7 @@
 // Methods: initialize, notifications/initialized, tools/list, tools/call.
 
 import { issueToken, verifyToken, extractBearer } from "./login.js";
-import { TOOLS, findTool, PROTOCOL_VERSION, soulCallParams } from "./tools.js";
+import { TOOLS, findTool, PROTOCOL_VERSION, SOUL_LOCAL, soulCallParams } from "./tools.js";
 import { findEmployee } from "./config.js";
 import { hasGrant } from "./grants.js";
 import { decide } from "./tiresias-decision.js";
@@ -424,21 +424,20 @@ async function handlePlan(toolName, args, env, identity) {
  * For tiresias.policy_check, the relay calls the Tiresias policy API directly.
  */
 async function dispatchTool(toolName, args, env, deps, identity, harness) {
-  // soul.walkthrough is handled locally: the relay seals the artifact into its own
-  // chain. It is not forwarded to soul-svc, because the walkthrough is about the
-  // relay's chain, not the soul backend.
-  if (toolName === "soul.walkthrough") {
-    return await handleWalkthrough(args, env, identity);
-  }
-  // soul.plan_post and soul.plan_revise are handled locally for the same reason: the plan
-  // is sealed into the relay's own chain. Comment and Proceed are not harness tools.
-  if (toolName === "soul.plan_post" || toolName === "soul.plan_revise") {
-    return await handlePlan(toolName, args, env, identity);
-  }
-  // soul.workspace_* are handled locally: the workspace lifecycle is sealed into the
-  // relay own chain, like the walkthrough and the plan.
-  if (toolName === "soul.workspace_create" || toolName === "soul.workspace_reuse" || toolName === "soul.workspace_clean") {
-    return await handleWorkspace(toolName, args, env, identity);
+  // The soul.* tools in SOUL_LOCAL (tools.js) are handled inside the relay and never
+  // forwarded to soul-svc: soul-svc has no such tools (contracts/soul-mcp/tools.json).
+  //  - soul.walkthrough: the relay seals the artifact into its own chain.
+  //  - soul.plan_post, soul.plan_revise: the plan is sealed into the relay's own chain.
+  //    Comment and Proceed are not harness tools.
+  //  - soul.workspace_*: the workspace lifecycle is sealed into the relay's own chain.
+  // A name in SOUL_LOCAL without a local handler fails closed; it is never forwarded.
+  if (SOUL_LOCAL.includes(toolName)) {
+    if (toolName === "soul.walkthrough") return await handleWalkthrough(args, env, identity);
+    if (toolName === "soul.plan_post" || toolName === "soul.plan_revise") {
+      return await handlePlan(toolName, args, env, identity);
+    }
+    if (toolName.startsWith("soul.workspace_")) return await handleWorkspace(toolName, args, env, identity);
+    throw new Error(`no local handler for ${toolName}`);
   }
   if (toolName.startsWith("soul.")) {
     return await callSoulBackend(toolName, args, env, deps, identity, harness);
