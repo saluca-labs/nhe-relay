@@ -1,0 +1,175 @@
+{
+  "_note": "Pinned from soul-svc mcp_server.py. The relay test (test/soul-contract.test.js) reads this file: every soul.* tool the relay forwards must map to a name here. Re-pin when soul-svc changes its MCP catalog or mount.",
+  "source": {
+    "repo": "salucallc/soul-svc",
+    "ref": "origin/main 2e93e98 (2026-12-03)",
+    "file": "mcp_server.py",
+    "git_blob": "a93e75b6c4e7c5bd8989362ea01cc14a4498903f",
+    "lines": {
+      "catalog": "81-323",
+      "unknown_tool": "500-504",
+      "mount": "533-591"
+    },
+    "serve_py_mount": "serve.py 212-218: mounted only when SOUL_MCP_EXPECTED_AGENT_ID is set"
+  },
+  "mount": {
+    "path": "/mcp/sse",
+    "transport": "sse",
+    "enabled_by_env": "SOUL_MCP_EXPECTED_AGENT_ID",
+    "agents_per_instance": 1,
+    "identity_gate": "the bearer token must resolve to SOUL_MCP_EXPECTED_AGENT_ID or every tool call is refused (isError)",
+    "known_defect": "At this ref mount_soul_mcp mounts a Starlette sub-app at path AND gives it Route(path), so the SSE GET handler answers at /mcp/sse/mcp/sse, not /mcp/sse (probed 2026-12-05 with starlette 1.3.1 route matching). The intended path is /mcp/sse; soul-svc owns the fix (inner Route should be /)."
+  },
+  "unknown_tool_text_prefix": "unknown tool: ",
+  "tools": [
+    {
+      "name": "soul_session_init",
+      "properties": [
+        "max_context_bytes",
+        "max_memories",
+        "persona",
+        "session_id",
+        "trust_filter"
+      ],
+      "required": [
+        "session_id"
+      ]
+    },
+    {
+      "name": "soul_session_payload",
+      "properties": [
+        "session_id"
+      ],
+      "required": [
+        "session_id"
+      ]
+    },
+    {
+      "name": "soul_memory_write",
+      "properties": [
+        "content",
+        "knowledge_tier",
+        "modality",
+        "session_id",
+        "topics"
+      ],
+      "required": [
+        "content",
+        "session_id"
+      ]
+    },
+    {
+      "name": "soul_memory_search",
+      "properties": [
+        "decay",
+        "limit",
+        "query",
+        "session_id"
+      ],
+      "required": [
+        "query"
+      ]
+    },
+    {
+      "name": "soul_memory_list",
+      "properties": [
+        "limit",
+        "session_id"
+      ],
+      "required": []
+    },
+    {
+      "name": "soul_memory_verify",
+      "properties": [],
+      "required": []
+    },
+    {
+      "name": "soul_identity",
+      "properties": [],
+      "required": []
+    },
+    {
+      "name": "soul_identity_anchors",
+      "properties": [
+        "kind",
+        "limit",
+        "order"
+      ],
+      "required": []
+    },
+    {
+      "name": "soul_mesh_heartbeat",
+      "properties": [
+        "agent_id",
+        "harness",
+        "node_id",
+        "session_id"
+      ],
+      "required": [
+        "harness",
+        "node_id",
+        "session_id"
+      ]
+    },
+    {
+      "name": "soul_mesh_sessions",
+      "properties": [],
+      "required": []
+    },
+    {
+      "name": "soul_mesh_message",
+      "properties": [
+        "body",
+        "from_session_id",
+        "message_type",
+        "subject",
+        "to_session_id"
+      ],
+      "required": [
+        "from_session_id",
+        "message_type",
+        "subject"
+      ]
+    },
+    {
+      "name": "soul_mesh_inbox",
+      "properties": [
+        "session_id"
+      ],
+      "required": [
+        "session_id"
+      ]
+    },
+    {
+      "name": "soul_mesh_tasks",
+      "properties": [
+        "assigned_session_id",
+        "limit",
+        "status"
+      ],
+      "required": []
+    },
+    {
+      "name": "soul_transcript_write",
+      "properties": [
+        "session_id",
+        "turns"
+      ],
+      "required": [
+        "session_id",
+        "turns"
+      ]
+    },
+    {
+      "name": "soul_transcript_close",
+      "properties": [
+        "close_reason",
+        "session_id"
+      ],
+      "required": [
+        "close_reason",
+        "session_id"
+      ]
+    }
+  ]
+}
