@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saluca.com/contracts/tiresias.enterprise.approval/v1/schema.json",
+  "title": "tiresias.enterprise.approval/v1",
+  "description": "Approval channel contract between nhe-relay (T1.16) and the tiresias-app-proxy approval channel (POST /cp/enterprise/approval). When Tiresias grades a tool call supervised, the relay creates a proposal here with the real tool name and arguments, and receives a pending approval id. The call runs only after a signed approval comes back. The signature is an HMAC-SHA-256 over the canonical JSON of the signed-approval fields, using a shared signing key. Transport: HTTPS POST, header Authorization: Bearer <relay credential>, JSON body = #/$defs/proposal_request. A 200 body is #/$defs/proposal_response. The signed approval (#/$defs/signed_approval) is issued out of band by the approval channel after a human decides; the caller brings it back to the relay, which verifies the signature and checks the tool and arguments match before proceeding.",
+  "$defs": {
+    "contract": {
+      "const": "tiresias.enterprise.approval/v1"
+    },
+    "approval_id": {
+      "type": "string",
+      "pattern": "^apr_[0-9a-f]{16}$",
+      "description": "A pending approval id: apr_ + 16 lowercase hex."
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Tool arguments, matched by canonical JSON against the signed approval."
+        }
+      }
+    },
+    "proposal_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "agent",
+        "tool",
+        "entity_id",
+        "proposal_nonce"
+      ],
+      "properties": {
+        "proposal_nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "A fresh random nonce per proposal. The approval channel is idempotent on it: the same nonce returns the same approval id (a network retry), a new nonce always gets a new approval id (a retry after deny or expiry, ADP-6)."
+        },
+        "contract": {
+          "$ref": "#/$defs/contract"
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registry agent slug."
+        },
+        "acting_as": {
+          "$ref": "#/$defs/identifier",
+          "description": "The acting employee id."
+        },
+        "tool": {
+          "$ref": "#/$defs/tool"
+        },
+        "entity_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The caller entity id."
+        },
+        "site": {
+          "$ref": "#/$defs/identifier",
+          "description": "The caller site, when the credential is bound to one."
+        }
+      }
+    },
+    "proposal_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "approval_id",
+        "status"
+      ],
+      "properties": {
+        "contract": {
+          "$ref": "#/$defs/contract"
+        },
+        "approval_id": {
+          "$ref": "#/$defs/approval_id"
+        },
+        "status": {
+          "enum": [
+            "pending"
+          ],
+          "description": "A new proposal is always pending until the human decides."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why the call was routed to approval (echoed from the decision)."
+        }
+      }
+    },
+    "signed_approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "approval_id",
+        "decision",
+        "tool",
+        "entity_id",
+        "ts",
+        "signature"
+      ],
+      "properties": {
+        "contract": {
+          "$ref": "#/$defs/contract"
+        },
+        "approval_id": {
+          "$ref": "#/$defs/approval_id"
+        },
+        "decision": {
+          "enum": [
+            "approve",
+            "deny"
+          ]
+        },
+        "tool": {
+          "$ref": "#/$defs/tool",
+          "description": "The exact tool and arguments the approval covers."
+        },
+        "entity_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ts": {
+          "type": "number",
+          "description": "Seconds since epoch when the decision was made (must be a safe integer)."
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "HMAC-SHA-256 over canonical({kind, v, approval_id, decision, tool, entity_id, ts})."
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "contract",
+        "error"
+      ],
+      "properties": {
+        "contract": {
+          "$ref": "#/$defs/contract"
+        },
+        "error": {
+          "enum": [
+            "approval_disabled",
+            "invalid_json",
+            "credential_required",
+            "invalid_credential",
+            "unknown_agent",
+            "invalid_tool"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
