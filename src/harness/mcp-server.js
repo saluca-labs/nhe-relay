@@ -14,7 +14,7 @@
 // Methods: initialize, notifications/initialized, tools/list, tools/call.
 
 import { issueToken, verifyToken, extractBearer } from "./login.js";
-import { TOOLS, findTool, PROTOCOL_VERSION } from "./tools.js";
+import { TOOLS, findTool, PROTOCOL_VERSION, soulCallParams } from "./tools.js";
 import { findEmployee } from "./config.js";
 import { hasGrant } from "./grants.js";
 import { decide } from "./tiresias-decision.js";
@@ -289,6 +289,16 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
     };
   }
 
+  // A backend that answers isError (soul-svc's "unknown tool", its foreign-identity refusal) is an
+  // error turn, not a success: it is passed on as isError and receipted as "error".
+  if (result.isError === true) {
+    const receipt = await receiptFor(env, deps, identity, toolName, "error");
+    return {
+      status: 200,
+      body: { jsonrpc: "2.0", id, result: { isError: true, content: result.content ?? [], _meta: { receipt } } }
+    };
+  }
+
   // 3. Receipt: every turn is receipted (D20).
   const receipt = await receiptFor(env, deps, identity, toolName, "ok");
 
@@ -442,19 +452,33 @@ async function dispatchTool(toolName, args, env, deps, identity, harness) {
   throw new Error(`no dispatcher for ${toolName}`);
 }
 
+// The soul-svc contract (pinned in contracts/soul-mcp/tools.json from soul-svc mcp_server.py):
+//  - tool names are soul_session_init, soul_memory_search and so on; soulCallParams maps each
+//    forwarded relay tool to one of them explicitly.
+//  - the MCP server is mounted at /mcp/sse with the SSE transport, and only when soul-svc runs
+//    with SOUL_MCP_EXPECTED_AGENT_ID set. One soul-svc instance serves exactly ONE agent: the
+//    relay's bearer must resolve to that agent or soul-svc refuses every call. The relay does
+//    not send entity_id or employee_id: soul-svc does not read them, and identity is fixed by
+//    the instance, not by an argument.
 async function callSoulBackend(toolName, args, env, deps, identity, harness) {
   const cfg = harness.soul;
   if (!cfg) throw new Error("soul backend not configured");
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const auth = {};
   const key = env[cfg.secret];
-  if (key) headers.authorization = `Bearer ${key}`;
+  if (key) auth.authorization = `Bearer ${key}`;
 
-  // Map the relay tool to the soul-svc MCP tool.
-  const soulTool = toolName.replace("soul.", "");
-  const soulArgs = { ...args, entity_id: identity.entityId, employee_id: identity.employeeId };
+  const params = soulCallParams(toolName, args);
+  const msg = cfg.transport === "sse"
+    ? await soulSseCall(cfg, auth, params, deps.fetcher)
+    : await soulHttpCall(cfg, auth, params, deps.fetcher);
+  return soulResult(msg);
+}
 
-  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: soulTool, arguments: soulArgs } };
-  const resp = await deps.fetcher(cfg.url, {
+/** MCP over a single JSON-RPC POST (streamable HTTP): the reply is JSON or one SSE data line. */
+async function soulHttpCall(cfg, auth, params, fetcher) {
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...auth };
+  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params };
+  const resp = await fetcher(cfg.url, {
     method: "POST",
     headers,
     body: JSON.stringify(rpc),
@@ -472,6 +496,105 @@ async function callSoulBackend(toolName, args, env, deps, identity, harness) {
       }
     }
   }
+  return msg;
+}
+
+/**
+ * Parse a text/event-stream body into events. Yields { event, data } per blank-line-terminated
+ * block; `event` defaults to "message" and multi-line data is joined with "\n".
+ * @param {ReadableStream<Uint8Array>} body
+ */
+export async function* sseEvents(body) {
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buf += dec.decode(value, { stream: true });
+      // Hold a trailing CR: it may be the first half of a CRLF split across chunks.
+      const hold = buf.endsWith("\r") ? 1 : 0;
+      const norm = buf.slice(0, buf.length - hold).replace(/\r\n?/g, "\n");
+      const blocks = norm.split("\n\n");
+      buf = blocks.pop() + buf.slice(buf.length - hold);
+      for (const block of blocks) {
+        let event = "message";
+        const data = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        }
+        if (data.length) yield { event, data: data.join("\n") };
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+/**
+ * MCP over the SSE transport, which is what soul-svc mounts (mcp.server.sse.SseServerTransport):
+ * open the event stream with GET, read the `endpoint` event, POST initialize, wait for its
+ * answer on the stream, POST notifications/initialized, POST tools/call and wait for its answer.
+ * The endpoint must be on the same origin as the configured url, so the relay's bearer never
+ * goes to a host the configuration did not name. Any failure throws (fails closed).
+ */
+async function soulSseCall(cfg, auth, params, fetcher) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), cfg.timeoutMs);
+  const aborted = new Promise((_, reject) => ctl.signal.addEventListener("abort", () => reject(new Error("soul MCP timed out"))));
+  aborted.catch(() => {});
+  let events;
+  try {
+    const stream = await Promise.race([
+      fetcher(cfg.url, { method: "GET", headers: { accept: "text/event-stream", ...auth }, signal: ctl.signal }),
+      aborted
+    ]);
+    if (!stream.ok || !stream.body) throw new Error(`soul MCP stream refused: HTTP ${stream.status}`);
+    events = sseEvents(stream.body);
+    const next = () => Promise.race([events.next(), aborted]);
+
+    const first = await next();
+    if (first.done || first.value.event !== "endpoint") throw new Error("soul MCP stream sent no endpoint");
+    const endpoint = new URL(first.value.data, cfg.url);
+    if (endpoint.origin !== new URL(cfg.url).origin) throw new Error("soul MCP endpoint is on another origin");
+
+    const post = async (message) => {
+      const r = await fetcher(endpoint.href, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...auth },
+        body: JSON.stringify(message),
+        signal: ctl.signal
+      });
+      if (!r.ok) throw new Error(`soul MCP message refused: HTTP ${r.status}`);
+    };
+    const answer = async (id) => {
+      for (;;) {
+        const n = await next();
+        if (n.done) throw new Error("soul MCP stream closed before the answer");
+        if (n.value.event !== "message") continue;
+        let m;
+        try { m = JSON.parse(n.value.data); } catch { continue; }
+        if (m && m.id === id) return m;
+      }
+    };
+
+    await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: SERVER_INFO } });
+    const init = await answer(1);
+    if (init.error) throw new Error(init.error.message ?? "soul MCP initialize failed");
+    await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params });
+    return await answer(2);
+  } finally {
+    clearTimeout(timer);
+    ctl.abort();
+    // Not awaited: a read still pending on a stalled stream must not hold the call open.
+    if (events) events.return(undefined).catch(() => {});
+  }
+}
+
+function soulResult(msg) {
   if (!msg || msg.error)
     throw new Error(msg?.error?.message ?? "soul backend error");
 

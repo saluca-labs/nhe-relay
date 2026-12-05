@@ -42,13 +42,14 @@ export const PROTOCOL_VERSION = "2025-06-18";
 export const TOOLS = [
   {
     name: "soul.session_init",
-    description: "Initialize a soul session for the employee entity. Returns a session id and the genesis state root.",
+    description: "Initialize a soul session for the employee agent: loads memories, global state and summary into a session payload.",
     inputSchema: {
       type: "object",
       properties: {
+        session_id: { type: "string", description: "The session id the harness chose for this session" },
         persona: { type: "string", description: "The persona id for this entity" }
       },
-      required: ["persona"]
+      required: ["session_id"]
     }
   },
   {
@@ -58,7 +59,8 @@ export const TOOLS = [
       type: "object",
       properties: {
         query: { type: "string", description: "Natural-language search query" },
-        k: { type: "integer", description: "Max results (1-10)", minimum: 1, maximum: 10 }
+        k: { type: "integer", description: "Max results (1-10)", minimum: 1, maximum: 10 },
+        session_id: { type: "string", description: "Optional: restrict to one session" }
       },
       required: ["query"]
     }
@@ -69,10 +71,11 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        session_id: { type: "string", description: "The session id from soul.session_init" },
         content: { type: "string", description: "The memory content to persist" },
         topics: { type: "array", items: { type: "string" }, description: "Topic tags for routing" }
       },
-      required: ["content"]
+      required: ["session_id", "content"]
     }
   },
   {
@@ -206,6 +209,47 @@ export const TOOLS = [
     }
   }
 ];
+
+/**
+ * The relay soul.* tools that are forwarded to the soul-svc MCP server, and the soul-svc tool
+ * each one calls. soul-svc names its tools soul_<name> (mcp_server.py _TOOL_CATALOG) and answers
+ * "unknown tool" for anything else, so the name is mapped explicitly here, never derived by
+ * stripping the "soul." prefix. `rename` maps a relay argument name to the soul-svc one where
+ * the two differ. contracts/soul-mcp/tools.json pins the soul-svc side; the contract test fails
+ * when a target here is missing from it.
+ */
+export const SOUL_FORWARD = Object.freeze({
+  "soul.session_init": Object.freeze({ tool: "soul_session_init", rename: Object.freeze({}) }),
+  "soul.memory_search": Object.freeze({ tool: "soul_memory_search", rename: Object.freeze({ k: "limit" }) }),
+  "soul.memory_write": Object.freeze({ tool: "soul_memory_write", rename: Object.freeze({}) }),
+  "soul.identity": Object.freeze({ tool: "soul_identity", rename: Object.freeze({}) })
+});
+
+/** The relay soul.* tools handled inside the relay (sealed into its own chain), never forwarded. */
+export const SOUL_LOCAL = Object.freeze([
+  "soul.walkthrough",
+  "soul.plan_post",
+  "soul.plan_revise",
+  "soul.workspace_create",
+  "soul.workspace_reuse",
+  "soul.workspace_clean"
+]);
+
+/**
+ * Build the soul-svc tools/call params for a forwarded relay tool. Throws for a soul.* tool that
+ * has no mapping, so an unmapped tool fails closed in the relay instead of reaching soul-svc
+ * under a name it does not know.
+ * @param {string} toolName relay tool name, e.g. "soul.session_init"
+ * @param {object} args the harness arguments
+ * @returns {{ name: string, arguments: object }}
+ */
+export function soulCallParams(toolName, args) {
+  const m = Object.hasOwn(SOUL_FORWARD, toolName) ? SOUL_FORWARD[toolName] : undefined;
+  if (!m) throw new Error(`no soul-svc mapping for ${toolName}`);
+  const out = {};
+  for (const [k, v] of Object.entries(args ?? {})) out[Object.hasOwn(m.rename, k) ? m.rename[k] : k] = v;
+  return { name: m.tool, arguments: out };
+}
 
 /** Return the tool names as an array. */
 export function toolNames() {
