@@ -252,6 +252,16 @@ describe("check 3: the walkthrough is hashed into the task's turn chain", () => 
     s.artifact.outcome = "maybe";
     expect(await verifyWalkthrough(HMAC, s.artifact, s.receipt)).toBe(false);
   });
+
+  it("WT13: a digest, root or chain_head that is not 64 lowercase hex is refused", async () => {
+    const t1 = await turn("soul.session_init", "ok", 100);
+    for (const field of ["digest", "root", "chain_head"])
+      for (const bad of ["not-hex", "", "A".repeat(64), "a".repeat(63), 42, null]) {
+        const { artifact, receipt } = await seal({ turn_receipts: [t1] });
+        artifact[field] = bad;
+        expect(await verifyWalkthrough(HMAC, artifact, receipt), `${field}=${String(bad)}`).toBe(false);
+      }
+  });
 });
 
 // ---------------------------------------------------------------------------

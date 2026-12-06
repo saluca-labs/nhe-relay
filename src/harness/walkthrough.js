@@ -344,8 +344,8 @@ export function isLocalSoulUrl(url) {
   if (/\.(local|lan|home\.arpa)$/.test(host)) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return false;
+  // No octet check here: new URL() already refuses a dotted IPv4 host with an octet over 255.
   const [a, b] = [Number(m[1]), Number(m[2])];
-  if (m.slice(1).some((x) => Number(x) > 255)) return false;
   return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 

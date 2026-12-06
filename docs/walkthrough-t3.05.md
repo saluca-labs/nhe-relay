@@ -79,10 +79,12 @@ included; only `done` means done.
 
 ```
 node --test test/walkthrough.test.js
-node tools/guard-mutations.mjs walkthrough
+node tools/guard-mutations.mjs
 ```
 
-The second command plants each fault below, runs `node --test`, and expects failures:
+The second command plants every guarded fault in the repo, the walkthrough faults below
+included (their names start with `walkthrough WT`), runs `node --test` for each, and expects
+failures:
 
 | Check | Planted fault | Test that goes red |
 | --- | --- | --- |
@@ -94,7 +96,11 @@ The second command plants each fault below, runs `node --test`, and expects fail
 | 2 Attested evidence | WT3 turn receipts not re-verified | WT3 (three tests, one through MCP) |
 | 3 Turn chain | WT4 chain head not checked | WT4: a dropped turn is caught by the chain ... |
 | | WT5 root not checked | WT5: a root that does not link chain_head and digest ... |
+| | WT13 malformed digest, root or chain_head accepted | WT13: a digest, root or chain_head that is not 64 lowercase hex is refused |
 | 4 Stored locally, required | WT7 non-local soul-svc accepted | WT7: a soul-svc that is not local is refused ... |
 | | WT8 refused store reported as made | WT8 ... |
 | | WT9 store skipped | cites the _meta.turn ... is stored, and two more |
 | | WT10 clean without a verified walkthrough | refuses without a walkthrough, with a broken one, or with another task's |
+
+`isLocalSoulUrl` has no octet-over-255 check: `new URL()` already refuses such a dotted IPv4
+host (`https://8.8.8.300/mcp` throws), so that check could never run and was removed.
