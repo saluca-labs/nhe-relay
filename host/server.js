@@ -20,6 +20,7 @@
 // The config file (relay.config.js) names which secret each provider needs.
 
 import http from "node:http";
+import { pathToFileURL } from "node:url";
 import workerDefault from "../src/index.js";
 import { LocalLimiter } from "../src/local-limiter.js";
 
@@ -294,8 +295,9 @@ export function startServer(opts = {}) {
 
 // When run directly (node host/server.js), start the server. A bad or missing port prints a
 // message and exits non-zero instead of letting http.Server emit ERR_SOCKET_BAD_PORT.
-// import.meta.url check for dual ESM/test compatibility.
-if (import.meta.url === `file://${process.argv[1]}`) {
+// import.meta.url check for dual ESM/test compatibility. argv[1] is a file system path; compare it as a
+// file URL: "file://" plus a Windows drive path never equals import.meta.url, which uses forward slashes.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     try {
         startServer();
     } catch (e) {

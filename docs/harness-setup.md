@@ -118,10 +118,10 @@ The relay exposes these MCP tools (visible via `tools/list`):
 
 | Tool | Backend | Description |
 |---|---|---|
-| `soul.session_init` | soul-svc | Initialize a soul session, get a genesis state root |
-| `soul.memory_search` | soul-svc | Search the entity personal memory partition |
-| `soul.memory_write` | soul-svc | Write a memory to the entity personal partition |
-| `soul.identity` | soul-svc | Return the entity identity, scopes, and anchor count |
+| `soul.session_init` | soul-svc `soul_session_init` | Initialize a soul session (`session_id` required) |
+| `soul.memory_search` | soul-svc `soul_memory_search` | Search the agent memory (`k` is sent as `limit`) |
+| `soul.memory_write` | soul-svc `soul_memory_write` | Write a memory (`session_id` and `content` required) |
+| `soul.identity` | soul-svc `soul_identity` | Return the agent identity and anchor count |
 | `knowledge.recall` | Asphodel | Retrieve passages from curated company knowledge sets |
 | `tiresias.policy_check` | Tiresias | Check whether a proposed action is allowed |
 
@@ -152,6 +152,35 @@ variable name contains `ADMIN`. If the credential is bound to a site, set `site`
 Grants are explicit: each employee needs a `grants` list and a bare `"*"` is refused. The contract files
 are vendored from tiresias-zt at the commit in `contracts/tiresias-enterprise-decision/PIN.json`; check
 them with `node tools/check-contract-pin.mjs` (add `--fetch` to compare against the pinned source).
+
+### soul-svc MCP contract (one agent per instance)
+
+The relay forwards `soul.session_init`, `soul.memory_search`, `soul.memory_write` and
+`soul.identity` to the soul-svc MCP server under soul-svc's own tool names (the second column above).
+The name map is explicit in `src/harness/tools.js` (`SOUL_FORWARD`); soul-svc answers
+`unknown tool` to any other name. The other `soul.*` tools (walkthrough, plan, workspace) are handled
+inside the relay and never reach soul-svc. The soul-svc side is pinned in
+`contracts/soul-mcp/tools.json` (from soul-svc `mcp_server.py`); `test/soul-contract.test.js` fails
+when a forwarded tool maps to a name that file does not list.
+
+- **Path and transport.** soul-svc mounts its MCP server at `/mcp/sse` with the MCP SSE transport
+  (GET opens the event stream, messages are POSTed to the endpoint the stream names). Configure
+  `harness.soul.url` as `https://<soul-svc>/mcp/sse` with `"transport": "sse"`. A url ending in `/sse`
+  with the `http` transport is refused at config load. The relay posts only to an endpoint on the same
+  origin as `url`.
+- **Mounted only with `SOUL_MCP_EXPECTED_AGENT_ID`.** soul-svc mounts the MCP server only when it
+  runs with `SOUL_MCP_EXPECTED_AGENT_ID` set; without it `/mcp/sse` does not exist.
+- **One soul-svc instance serves one agent.** soul-svc checks that the bearer the relay sends
+  (`harness.soul.secret`) resolves to `SOUL_MCP_EXPECTED_AGENT_ID` and refuses every call otherwise.
+  The relay does not send `entity_id` or `employee_id` to soul-svc (soul-svc does not read them), so
+  every employee whose grants reach the forwarded `soul.*` tools reads and writes that one agent's
+  memory. Run one soul-svc instance (and one relay soul block) per employee agent.
+- **Errors stay errors.** A soul-svc answer with `isError` (an unknown tool, a foreign identity) is
+  returned to the harness as an error and receipted as `error`, never as a success.
+- **Known soul-svc defect (2026-12-05).** At soul-svc `2e93e98` `mount_soul_mcp` gives its sub-app
+  `Route(path)` under `app.mount(path, ...)`, so the SSE handler answers at `/mcp/sse/mcp/sse`, not
+  `/mcp/sse`. The relay targets the intended `/mcp/sse`; soul-svc owns the fix (the inner route
+  should be `/`). Until then a live relay to soul-svc call does not connect.
 
 ## Step 4: Verify the connection
 
