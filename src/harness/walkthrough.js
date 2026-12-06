@@ -315,10 +315,10 @@ export async function verifyWalkthrough(hmacKey, artifact, receipt) {
   if (digest !== expectedDigest) return false;
   if (root !== (await walkthroughRoot(artifact.chain_head, digest))) return false;
 
-  // 3. Receipt over the root.
+// 3. Receipt over the root.
   if (!(await checkReceipt(hmacKey, walkthroughReceiptFields(artifact), receipt))) return false;
 
-// 4. The no-evidence invariant.
+  // 4. The no-evidence invariant.
   if (artifact.outcome !== computeOutcome(ev, artifact.outcome)) return false;
 
   return true;
