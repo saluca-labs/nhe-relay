@@ -133,23 +133,67 @@ chain is verifiable without the player's words or the model's reply.
 
 ### Harness MCP tool-call receipts (check C)
 
-The harness MCP server (`src/harness/mcp-server.js`) issues a chained receipt for every
-tools/call. When `AUDIT_SINK_URL` is configured, `receiptFor` posts the receipt (the signed
-fields plus the HMAC hex) to that URL over HTTP, so every tool call is provable in the audit
-chain. If the post fails (non-2xx or network error), the result carries
-`receipt_delivery: "failed"` and non-read tool calls are refused: the result is replaced
-with an error so the call cannot succeed without a provable audit entry (cannot tell is a
-refusal). Read tools (soul.memory_search, soul.identity, knowledge.recall,
-tiresias.policy_check, soul.workspace_reuse) still return their result since nothing was
-changed. The delivery check runs before the result is returned, so the refusal happens
-before any write is confirmed.
+The harness MCP server (`src/harness/mcp-server.js`) appends a receipt for every tools/call
+to the relay's audit chain (`src/harness/audit-chain.js`). The re-brief of 2026-12-05 closed
+three gaps the audits named in the first version (an unchained HTTP POST, sent after the
+write had already run):
 
-Tested with a real local HTTP listener (a real socket, not a stub):
-- After one successful tool call, the listener received exactly one receipt whose HMAC
-  verifies with `RELAY_HMAC_KEY` via `checkReceipt`.
-- A non-read tool call (soul.memory_write) is refused when the sink returns 500.
-- A read tool call (soul.memory_search) returns its result even when the sink returns 500.
-- Planted fault (disable the sink POST): the "posts exactly one receipt" test goes RED.
+**1. The receipt is delivered BEFORE a write runs, and a refused delivery refuses the write.**
+A tool that is not a read (anything outside soul.memory_search, soul.identity,
+knowledge.recall, tiresias.policy_check, soul.workspace_reuse) gets an `intent` receipt after
+the policy and grant checks and before `dispatchTool`. When `AUDIT_SINK_URL` is configured and
+the sink does not accept the intent receipt (non-2xx, network error, 5 s timeout), the call is
+refused with `receipt_delivery: "failed"` and the backend is never called. After the call, an
+`ok` or `error` outcome receipt follows. If that outcome receipt fails to deliver, the result is
+still returned, flagged `receipt_delivery: "failed"`: the change has landed and its intent is
+already in the chain, and telling the agent "error" would make it repeat a change that landed.
+Read tools are receipted once, after the call, and return their result flagged when the sink
+refuses (nothing was changed).
+
+**2. The receipts form a real hash chain, verifiable from the head.** Each entry is
+`{entity_id, session_hash, tool, outcome, ts, seq, prev, receipt}`. `prev` is the SHA-256 entry
+hash of the previous entry (64 zeros for the first), `seq` counts from 1, and the HMAC receipt
+covers every field including `seq` and `prev`. `verifyChain(entries, head, key)` walks from the
+head hash down to genesis, recomputing each entry hash and checking each HMAC; a removed entry
+leaves a `prev` that resolves to nothing, an altered or reordered entry no longer hashes to the
+value its successor names, and an entry the walk does not reach is reported as an orphan. The
+head only advances when the sink accepted the entry, and appends are serialised, so concurrent
+calls cannot fork the chain and the sink never misses an entry the head counts.
+
+**3. The chain head is read back at `GET /v1/audit/head`** (`handleAuditHead`, wired in
+`src/index.js` and so on the self-hosted `host/server.js`, which binds one `AuditChain` per
+server as `env.AUDIT_CHAIN`). It needs a valid employee bearer token and answers
+`{chain: "nhe-relay/audit-chain/v1", seq, head, genesis}`. An auditor reads the head, fetches
+the entries from the sink, and runs `verifyChain`. `tools/spike-t1.00-live.mjs`, named by the
+wiring check, does not exist in this repository at any commit (`git log --all --
+tools/spike-t1.00-live.mjs` is empty), so there is nothing to wire or remove; the live run on
+the reference install is check D, now T1.06's.
+
+Limits, stated: the head lives in the relay process and is not persisted, so a restarted relay
+starts a new chain at seq 1; the sink is the durable record. Without `AUDIT_SINK_URL` the
+entries are linked and the head advances, but the entries themselves are not kept anywhere, so
+only the head is provable. A production install must set `AUDIT_SINK_URL`.
+
+Tested in `test/audit-receipt-chain.test.js` (8 tests) with a real local HTTP sink (a real
+socket), each shown RED on a planted fault first:
+- Sink returns 500 for soul.memory_write: soul-svc is never called, the call is refused, the
+  head stays at seq 0. Sink accepts: the order is intent receipt, write, outcome receipt.
+  Planted fault: the write moved back before the delivery check (`dispatchTool` called ahead
+  of the intent receipt): both tests RED.
+- Three calls give five linked entries, each `prev` equal to the previous entry's hash, and
+  `verifyChain` from the head read back by `handleAuditHead` passes; a removed (middle or
+  newest), altered or reordered entry fails; four concurrent calls do not fork the chain.
+  Planted fault: the previous-hash link dropped (`prev` always genesis): the intact-chain and
+  concurrency tests RED.
+- `handleAuditHead` answers 401 with no or a forged bearer and 503 with the harness off; over
+  a real socket, `host/server.js` answers `GET /v1/audit/head` with 503 harness_disabled (the
+  shipped config has the harness off) and an unrouted path with 404. Planted fault: the route
+  removed from `src/index.js`: RED.
+- `test/audit-sink.test.js` (3 tests) still covers delivery; its HMAC check now covers `seq`
+  and `prev`.
+- Five mutants in `tools/guard-mutations.mjs` (`node tools/guard-mutations.mjs T1.00`): write
+  before the intent receipt, undelivered intent not refusing, previous-hash link dropped, head
+  advancing on a refused delivery, route unwired. All five killed.
 
 ### Trusted proxy IP resolution (checks A and B)
 
@@ -176,12 +220,11 @@ The `x-forwarded-for` header read is inside the `isTrustedProxy` branch only (ch
 |---|---|---|
 | A: TRUSTED_PROXIES test | MET | `node --test test/server.test.js`: 15 tests pass, planted fault (unconditional x-forwarded-for) shown RED |
 | B: x-forwarded-for only in trusted-proxy branch | MET | `grep -n x-forwarded-for host/server.js`: the header read at line 226 is inside `resolveClientIp` guarded by `isTrustedProxy` |
-| C: audit chain receipt via AUDIT_SINK_URL | MET | `node --test test/audit-sink.test.js`: 3 tests pass with a real local HTTP listener, planted fault (disable sink POST) shown RED |
-| D: pea-verifier relay-live on reference install | DEFERRED | Blocked on T1.06 (signed installer and reference install). Plan item 3 states: after T1.06 has a live install and T1.17 has landed, add `pea_verifier relay-live`. T1.17 has landed (PR #11); T1.06 has not been scheduled yet. The check is written, not run: it imports nothing from nhe-relay and runs the allow/deny grant case, the cross-employee 403 case, and the chain-head read-back. |
+| C: audit chain receipts | MET | `node --test test/audit-receipt-chain.test.js test/audit-sink.test.js`: 11 tests pass with a real local HTTP sink; write refused before it runs on a refused receipt, hash chain verified from `GET /v1/audit/head`; planted faults (write before the check, previous-hash link dropped, route unwired) each shown RED |
+| D: pea-verifier relay-live on reference install | MOVED TO T1.06 | Cristian, 2026-12-05, in the main session: "move it". Not this task's acceptance. |
 
-Check D is not a gap in this task. It is an explicit deferral: the plan assigns it to a
-later task (T1.06) whose predecessor (the signed installer and reference install) does not
-exist yet. The milestone exit criteria that require the reference install (signed installer,
+Check D is not a gap in this task: on 2026-12-05 Cristian moved it into T1.06's acceptance,
+since it needs the signed installer and reference install, which do not exist yet. The milestone exit criteria that require the reference install (signed installer,
 end-to-end agent provisioning through 10 pipeline steps, independent verifier on reference
 install) are milestone-level, not T1.00-level. T1.00 delivers checks A, B and C; D waits for
 T1.06.
@@ -285,16 +328,21 @@ is Tiresias's decision API (W4), not the relay.
 - `test/isolation.test.js` (new): 7 tests for multi-employee isolation
 - `test/audit-chain.test.js` (new): 4 tests for receipt audit chain
 - `test/audit-sink.test.js` (new): 3 tests for AUDIT_SINK_URL receipt delivery
-- `src/harness/mcp-server.js` (modified): receiptFor posts to AUDIT_SINK_URL, refuses non-read tools on delivery failure
+- `src/harness/mcp-server.js` (modified): intent receipt delivered before a write runs, refusal on a failed delivery, `handleAuditHead`
+- `src/harness/audit-chain.js` (new): the hash-chained audit log, `verifyChain`
+- `src/index.js`, `host/server.js` (modified): `GET /v1/audit/head` route, one `AuditChain` per server
+- `test/audit-receipt-chain.test.js` (new): 8 tests for the three gaps of the 2026-12-05 re-brief
+- `tools/guard-mutations.mjs` (modified): five T1.00 mutants, optional name filter
 - `docs/spike-t1.00.md` (new): this report
 
 ## How to re-check
 
 ```bash
-node --test                                    # 514 tests, 0 failures
+node --test                                    # 537 tests, 0 failures
 node --test test/server.test.js                # 15 tests (check A)
 grep -n x-forwarded-for host/server.js         # header read only inside isTrustedProxy (check B)
-node --test test/audit-sink.test.js             # 3 tests with real HTTP listener (check C)
+node --test test/audit-receipt-chain.test.js test/audit-sink.test.js   # 11 tests (check C)
+node tools/guard-mutations.mjs T1.00           # the five audit-chain mutants, all killed
 node host/server.js                             # starts on 127.0.0.1:8787
 curl http://127.0.0.1:8787/health              # {"ok":true,"service":"nhe-relay",...}
 ```

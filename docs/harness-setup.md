@@ -131,6 +131,18 @@ Each call is:
 - **Receipted**: the relay issues a chained HMAC receipt (in `_meta.receipt`), verifiable
   without storing content.
 
+### Audit chain (AUDIT_SINK_URL, GET /v1/audit/head)
+
+Every receipt is an entry in one hash chain (`src/harness/audit-chain.js`): it carries `seq`
+and `prev`, the hash of the entry before it, and the HMAC covers both. Set `AUDIT_SINK_URL`
+(and optionally `AUDIT_SINK_SECRET`, sent as a bearer) and each entry is POSTed there as JSON;
+the chain head only advances when the sink answers 2xx. A tool that is not a read is
+receipted (`outcome: "intent"`) BEFORE it runs, and is refused without running when the sink
+does not accept that receipt. `GET /v1/audit/head` (employee bearer required) returns
+`{chain, seq, head, genesis}`; verify the sink's entries with `verifyChain(entries, head, key)`.
+Without `AUDIT_SINK_URL` only the head is kept, in the relay process, and it restarts at seq 1
+when the relay restarts: a production install must set the sink.
+
 ### Tiresias decision contract (fail closed)
 
 `harness.tiresias` is required when the harness is enabled; a config without it refuses to load.
