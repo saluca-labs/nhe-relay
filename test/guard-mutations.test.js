@@ -14,7 +14,6 @@ import { fileURLToPath } from "node:url";
 import { MUTANTS, pattern, killedBy, tail, runGuards } from "../tools/guard-mutations.mjs";
 
 const TOOL = fileURLToPath(new URL("../tools/guard-mutations.mjs", import.meta.url));
-const REPO = fileURLToPath(new URL("..", import.meta.url));
 
 const GUARDED = 'export function sign(x) {\n  // plain note\n  if (x < 0) return "neg";\n  return "pos";\n}\n';
 const TEST = 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { sign } from "./g.js";\ntest("negative", () => assert.equal(sign(-1), "neg"));\n';
@@ -104,9 +103,20 @@ describe("guard-mutations run logic", () => {
         expect(pattern("a.b(c)").test("axb(c)")).toBe(false);
     });
 
-    it("finds every listed guard in its file, so no mutant is a CANNOT TELL", () => {
-        const absent = MUTANTS.filter((m) => !pattern(m.from).test(readFileSync(join(REPO, m.file), "utf8"))).map((m) => m.name);
-        expect(absent).toEqual([]);
+    // No test here reads the guarded modules' source text: such a test fails when a module is
+    // re-printed with the same behaviour (another quote style, comments dropped), so the C5
+    // mutation run cannot tell a kill from a re-print. A guard missing from its file is reported
+    // by the tool itself (CANNOT TELL, exit 1, covered on the scratch project above).
+    it("lists every mutant with a name, a file and a guard text that differs from its replacement", () => {
+        const names = new Set();
+        for (const m of MUTANTS) {
+            expect(typeof m.name === "string" && m.name.length > 0).toBe(true);
+            expect(typeof m.file === "string" && m.file.length > 0).toBe(true);
+            expect(typeof m.from === "string" && m.from.length > 0).toBe(true);
+            expect(m.from === m.to).toBe(false);
+            names.add(m.name);
+        }
+        expect(names.size).toBe(MUTANTS.length);
     });
 
     it("runs as the entry point with the filter from argv[2] and exits 1 on an unmatched filter", () => {

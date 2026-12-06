@@ -47,7 +47,8 @@ describe("worker wiring", () => {
     const src = readFileSync(here("../src/index.js"), "utf8");
     // the merge gate's own SEC-5 pattern for JavaScript
     expect(/headers\s*:\s*(\{\s*\.\.\.\s*)?(req|request|ctx\.request|c\.req|event\.request)\.(headers|raw\.headers)\b/.test(src)).toBe(false);
-    expect(src.includes("headers: authOnlyHeaders(request.headers)")).toBe(true);
+    // Matched across any spacing, so a re-printed src/index.js with the same code still passes.
+    expect(/headers\s*:\s*authOnlyHeaders\(\s*request\.headers\s*\)/.test(src)).toBe(true);
   });
 });
 
