@@ -9,7 +9,9 @@
 //   1. Authenticated: the bearer token resolves to an employee and entity identity.
 //   2. Policy-checked: Tiresias decides allow or deny before the backend is called.
 //   3. Grant-checked: the employee's grants must authorise the requested tool.
-//   4. Receipted: the relay issues a chained receipt (HMAC over the call), per D20.
+//   4. Receipted: the relay issues a chained receipt (HMAC over the call), per D20, into the
+//      audit chain (audit-chain.js). A non-read tool's intent receipt is delivered before it
+//      runs; GET /v1/audit/head reads the chain head back.
 //
 // Methods: initialize, notifications/initialized, tools/list, tools/call.
 
@@ -18,7 +20,8 @@ import { TOOLS, findTool, PROTOCOL_VERSION, SOUL_LOCAL, soulCallParams } from ".
 import { findEmployee } from "./config.js";
 import { hasGrant } from "./grants.js";
 import { decide } from "./tiresias-decision.js";
-import { keyedId, issueReceipt } from "../chain.js";
+import { keyedId } from "../chain.js";
+import { defaultAuditChain } from "./audit-chain.js";
 import { createWalkthrough } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
@@ -26,8 +29,9 @@ import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
 /**
  * Tools whose result carries no side effects on a backend. When the audit-sink delivery fails
  * for a read tool, the result is still returned (with receipt_delivery: "failed") because
- * nothing was changed. For a non-read tool, a failed delivery means the call cannot be proven
- * in the audit chain, so the call is refused (cannot tell is a refusal).
+ * nothing was changed. Every other tool gets an intent receipt BEFORE it runs; when that
+ * receipt cannot be delivered the call cannot be proven in the audit chain, so it is refused
+ * and the backend is never called (cannot tell is a refusal).
  */
 const READ_TOOLS = new Set([
   "soul.memory_search",
@@ -291,7 +295,29 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
     };
   }
 
-  // 2. Dispatch to the backend.
+  // 2. Intent receipt, BEFORE the backend is called. A tool that is not a read changes something,
+  // so its intent must be in the audit chain before it runs: when the receipt cannot be
+  // delivered to the audit sink, the call is refused and the backend is never called (cannot
+  // tell is a refusal). Read tools change nothing and are receipted once, after the call.
+  if (!isReadTool(toolName)) {
+    const intent = await receiptFor(env, deps, identity, toolName, "intent");
+    if (intent.delivery === "failed") {
+      return {
+        status: 200,
+        body: {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: "Receipt delivery to audit sink failed; call refused before it ran (cannot tell is a refusal)." }],
+            _meta: { receipt: intent.receipt, receipt_delivery: "failed" }
+          }
+        }
+      };
+    }
+  }
+
+  // 3. Dispatch to the backend.
   let result;
   try {
     result = await dispatchTool(toolName, args, env, deps, identity, harness);
@@ -325,26 +351,11 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
     };
   }
 
-  // 3. Receipt: every turn is receipted (D20). When AUDIT_SINK_URL is configured and the
-  // delivery fails, a non-read tool call is refused (cannot tell is a refusal): the result
-  // is replaced with an error so the call cannot succeed without a provable audit entry.
+  // 4. Outcome receipt: every turn is receipted (D20). For a non-read tool the intent receipt is
+  // already in the chain, and the call has run: if this outcome receipt fails to deliver, the
+  // result is still returned (refusing now would not undo the change, and an agent told "error"
+  // would repeat a change that already landed), flagged receipt_delivery "failed".
   const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "ok");
-
-  if (delivery === "failed" && !isReadTool(toolName)) {
-    return {
-      status: 200,
-      body: {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          isError: true,
-          content: [{ type: "text", text: "Receipt delivery to audit sink failed; call refused (cannot tell is a refusal)." }],
-          _meta: { receipt, receipt_delivery: "failed" }
-        }
-      }
-    };
-  }
-
   const meta = { receipt };
   if (delivery === "failed") meta.receipt_delivery = "failed";
 
@@ -379,8 +390,15 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
 }
 
 /**
- * Issue a receipt for a tool call. The receipt is an HMAC over the tool name, the entity id,
- * and the outcome, so it is verifiable without storing content.
+ * Issue a receipt for a tool call and append it to the audit chain (audit-chain.js). The
+ * receipt is an HMAC over the tool name, the entity id, the outcome, the chain position (seq)
+ * and the previous entry's hash (prev), so it is verifiable without storing content and a
+ * removed or altered receipt breaks the chain.
+ *
+ * When AUDIT_SINK_URL is configured, the entry is POSTed to the sink and the chain head only
+ * advances when the sink accepts it (2xx); otherwise delivery is "failed" and the caller
+ * decides (a non-read tool is refused before it runs). Without a sink the entry is committed
+ * to the relay's own chain, readable at GET /v1/audit/head.
  */
 async function receiptFor(env, deps, identity, toolName, outcome) {
   const key = env.RELAY_HMAC_KEY;
@@ -393,32 +411,44 @@ async function receiptFor(env, deps, identity, toolName, outcome) {
     outcome,
     ts
   };
-  const receipt = await issueReceipt(key, fields);
-
-  // When AUDIT_SINK_URL is configured, post the receipt (fields plus HMAC) to the audit
-  // sink so the call is provable in the chain. If the post fails, delivery is "failed" and
-  // the caller refuses non-read tool calls (cannot tell is a refusal).
-  let delivery = "ok";
+  const chain = deps.auditChain ?? defaultAuditChain;
   const sinkUrl = env.AUDIT_SINK_URL;
-  if (typeof sinkUrl === "string" && sinkUrl.length > 0) {
-    try {
-      const headers = { "content-type": "application/json" };
-      const sinkSecret = env.AUDIT_SINK_SECRET;
-      if (sinkSecret) headers.authorization = `Bearer ${sinkSecret}`;
-      const resp = await deps.fetcher(sinkUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ ...fields, receipt }),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!resp.ok) delivery = "failed";
-    } catch {
-      delivery = "failed";
-    }
-  }
-
-  return { receipt, delivery };
+  const deliver = async (entry) => {
+    if (typeof sinkUrl !== "string" || sinkUrl.length === 0) return true;
+    const headers = { "content-type": "application/json" };
+    const sinkSecret = env.AUDIT_SINK_SECRET;
+    if (sinkSecret) headers.authorization = `Bearer ${sinkSecret}`;
+    const resp = await deps.fetcher(sinkUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(entry),
+      signal: AbortSignal.timeout(5000),
+    });
+    return resp.ok === true;
+  };
+  const { entry, delivered } = await chain.append(key, fields, deliver);
+  return { receipt: entry.receipt, seq: entry.seq, prev: entry.prev, delivery: delivered ? "ok" : "failed" };
 }
+
+/**
+ * Handle GET /v1/audit/head: the audit chain head read-back. An auditor (or the reference
+ * install check) reads the head, fetches the entries from the audit sink, and verifies them
+ * with verifyChain (audit-chain.js), walking from this head to genesis. Requires a valid
+ * employee bearer token, like /mcp: the head reveals the call count, so it is not public.
+ */
+export async function handleAuditHead(env, deps) {
+  const harness = deps.harness;
+  if (!harness || !harness.enabled)
+    return { status: 503, body: { error: "harness_disabled" } };
+  const authHeader = deps.authHeader ?? "authorization";
+  const token = extractBearer(deps.headers?.get?.(authHeader) ?? deps.headers?.[authHeader] ?? "");
+  const identity = token ? await verifyToken(env.RELAY_HMAC_KEY, token, deps.now ? deps.now() : undefined) : null;
+  if (!identity)
+    return { status: 401, body: { error: "unauthorized" } };
+  const chain = deps.auditChain ?? defaultAuditChain;
+  return { status: 200, body: chain.head() };
+}
+
 
 /**
  * Handle soul.walkthrough locally (D21 item 1). Creates a sealed walkthrough artifact

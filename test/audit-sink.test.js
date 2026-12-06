@@ -12,6 +12,7 @@ import { handleLogin, handleMcp } from "../src/harness/mcp-server.js";
 import { loadHarnessConfig } from "../src/harness/config.js";
 import { issueToken } from "../src/harness/login.js";
 import { checkReceipt } from "../src/chain.js";
+import { receiptFields } from "../src/harness/audit-chain.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import http from "node:http";
 
@@ -107,15 +108,10 @@ describe("audit chain: receipt delivery via AUDIT_SINK_URL", () => {
       expect(posted.outcome).toBe("ok");
       expect(posted.receipt).toMatch(/^[0-9a-f]{64}$/);
 
-      // The HMAC verifies with RELAY_HMAC_KEY.
-      const fields = {
-        entity_id: posted.entity_id,
-        session_hash: posted.session_hash,
-        tool: posted.tool,
-        outcome: posted.outcome,
-        ts: posted.ts,
-      };
-      const valid = await checkReceipt(HMAC, fields, posted.receipt);
+      // The HMAC verifies with RELAY_HMAC_KEY, over the call fields and its chain position.
+      expect(Number.isSafeInteger(posted.seq)).toBe(true);
+      expect(posted.prev).toMatch(/^[0-9a-f]{64}$/);
+      const valid = await checkReceipt(HMAC, receiptFields(posted), posted.receipt);
       expect(valid).toBe(true);
     } finally {
       listener.server.close();

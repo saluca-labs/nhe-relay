@@ -15,6 +15,7 @@
 //   RELAY_ENABLED   - "yes" to accept traffic (ships off)
 //   NHE_RELAY_PORT  - TCP port to listen on (falls back to PORT, then errors out)
 //   TRUSTED_PROXIES - comma list of IPs/CIDRs whose x-forwarded-for is trusted (default: none)
+//   AUDIT_SINK_URL  - where each audit chain entry is POSTed (harness mode; see docs/harness-setup.md)
 //
 // Provider secrets (e.g. LLM_KEY) are read from process.env at call time, same as Worker secrets.
 // The config file (relay.config.js) names which secret each provider needs.
@@ -23,6 +24,7 @@ import http from "node:http";
 import { pathToFileURL } from "node:url";
 import workerDefault from "../src/index.js";
 import { LocalLimiter } from "../src/local-limiter.js";
+import { AuditChain } from "../src/harness/audit-chain.js";
 
 /**
  * Build the env object from process.env. Worker bindings (LIMITER, AI) are replaced by
@@ -242,6 +244,9 @@ export function createServer(opts = {}) {
     const limiter = opts.limiter ?? new LocalLimiter();
 
     if (!env.LIMITER) env.LIMITER = makeLimiterBinding(limiter);
+    // One audit chain per server: every tools/call receipt is linked into it, and
+    // GET /v1/audit/head reads its head back (src/harness/audit-chain.js).
+    if (!env.AUDIT_CHAIN) env.AUDIT_CHAIN = opts.auditChain ?? new AuditChain();
 
     // Trusted proxies: only peers in this list may set the client IP via x-forwarded-for.
     const trustedProxies = parseTrustedProxies(env.TRUSTED_PROXIES);

@@ -13,7 +13,8 @@ import { genesis } from "./chain.js";
 import { registry, isPersonaId } from "./personas.js";
 import { SESSION_RE } from "./relay.js";
 import configJson from "../relay.config.js";
-import { handleLogin, handleMcp, authOnlyHeaders } from "./harness/mcp-server.js";
+import { handleLogin, handleMcp, handleAuditHead, authOnlyHeaders } from "./harness/mcp-server.js";
+import { defaultAuditChain } from "./harness/audit-chain.js";
 export { Limiter } from "./limiter.js";
 export const VERSION = "0.1.0";
 let cached = null;
@@ -152,9 +153,21 @@ export default {
                 env,
                 now: Date.now,
                 log,
+                auditChain: env.AUDIT_CHAIN ?? defaultAuditChain,
             });
             if (r.body === null)
                 return new Response(null, { status: r.status });
+            return json(r.status, r.body, origin, cors);
+        }
+        // GET /v1/audit/head: the audit chain head read-back (seq and hash of the last receipt),
+        // so the entries held by the audit sink can be verified from the head down to genesis.
+        if (url.pathname === "/v1/audit/head" && request.method === "GET") {
+            const r = await handleAuditHead(env, {
+                harness: config?.harness ?? null,
+                headers: authOnlyHeaders(request.headers),
+                now: Date.now,
+                auditChain: env.AUDIT_CHAIN ?? defaultAuditChain,
+            });
             return json(r.status, r.body, origin, cors);
         }
         return json(404, { fallback: true, reason: "not_found" }, origin, cors);
