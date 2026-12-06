@@ -5,9 +5,12 @@
 //
 // Every tools/call receipt is an entry in one hash chain:
 //
-//   entry   = { entity_id, session_hash, tool, outcome, ts, seq, prev, receipt }
-//   receipt = HMAC-SHA-256(RELAY_HMAC_KEY, canonical({kind: receipt, v, entity_id, session_hash,
-//                                                    tool, outcome, ts, seq, prev}))
+//   entry        = { entity_id, session_hash, tool, outcome, ts, turn_receipt, seq, prev, receipt }
+//   turn_receipt = HMAC-SHA-256(RELAY_HMAC_KEY, canonical({kind: receipt, v, entity_id,
+//                                                         session_hash, tool, outcome, ts}))
+//                  (the turn receipt walkthrough.js verifies, cited in soul.walkthrough)
+//   receipt      = HMAC-SHA-256(RELAY_HMAC_KEY, canonical({kind: receipt, v, entity_id, session_hash,
+//                                                    tool, outcome, ts, turn_receipt, seq, prev}))
 //   hash    = SHA-256( UTF-8(canonical({kind: "nhe-relay/audit-entry", v, ...entry})) )
 //
 // `prev` is the hash of the entry before it (AUDIT_GENESIS for the first), and `seq` counts from
@@ -33,14 +36,25 @@ const ENTRY_KIND = "nhe-relay/audit-entry";
 
 const enc = new TextEncoder();
 
-/** The fields the receipt HMAC covers: everything in the entry except the receipt itself. */
-export function receiptFields(entry) {
+/**
+ * The fields the turn receipt HMAC covers: the turn alone, no chain position. These are the
+ * fields walkthrough.js (turnReceiptFields) verifies a cited turn receipt against.
+ */
+export function turnFields(entry) {
   return {
     entity_id: entry.entity_id,
     session_hash: entry.session_hash,
     tool: entry.tool,
     outcome: entry.outcome,
     ts: entry.ts,
+  };
+}
+
+/** The fields the receipt HMAC covers: everything in the entry except the receipt itself. */
+export function receiptFields(entry) {
+  return {
+    ...turnFields(entry),
+    turn_receipt: entry.turn_receipt,
     seq: entry.seq,
     prev: entry.prev,
   };
@@ -73,7 +87,8 @@ export class AuditChain {
    */
   append(key, fields, deliver) {
     const run = async () => {
-      const draft = { ...fields, seq: this.seq + 1, prev: this.hash };
+      const turn_receipt = await issueReceipt(key, turnFields(fields));
+      const draft = { ...turnFields(fields), turn_receipt, seq: this.seq + 1, prev: this.hash };
       const receipt = await issueReceipt(key, receiptFields(draft));
       const entry = { ...draft, receipt };
       const hash = await entryHash(entry);
@@ -120,6 +135,8 @@ export async function verifyChain(entries, head, key) {
     if (e.seq !== seq) return { ok: false, reason: "seq_mismatch", seq };
     if (key !== undefined && !(await checkReceipt(key, receiptFields(e), e.receipt)))
       return { ok: false, reason: "receipt_invalid", seq };
+    if (key !== undefined && !(await checkReceipt(key, turnFields(e), e.turn_receipt)))
+      return { ok: false, reason: "turn_receipt_invalid", seq };
     cur = e.prev;
     seq -= 1;
     reached += 1;

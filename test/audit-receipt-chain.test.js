@@ -13,7 +13,9 @@ import http from "node:http";
 import { handleMcp, handleAuditHead } from "../src/harness/mcp-server.js";
 import { loadHarnessConfig } from "../src/harness/config.js";
 import { issueToken } from "../src/harness/login.js";
-import { AuditChain, AUDIT_GENESIS, entryHash, verifyChain } from "../src/harness/audit-chain.js";
+import { AuditChain, AUDIT_GENESIS, entryHash, verifyChain, receiptFields } from "../src/harness/audit-chain.js";
+import { verifyTurnReceipt } from "../src/harness/walkthrough.js";
+import { issueReceipt } from "../src/chain.js";
 import { createServer } from "../host/server.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 
@@ -165,6 +167,35 @@ describe("gap 2: receipts form a hash chain verifiable from the head", () => {
     expect((await verifyChain(altered, head, HMAC)).ok).toBe(false);
     const reordered = [entries[0], entries[2], entries[1], entries[3], entries[4]].map((x, i) => ({ ...x, seq: i + 1 }));
     expect((await verifyChain(reordered, head, HMAC)).ok).toBe(false);
+  });
+
+  it("the turn receipt a call hands back (_meta.turn) is in the chain and verifies as walkthrough evidence", async () => {
+    const events = [];
+    const sink = await makeSink(200, events);
+    try {
+      const chain = new AuditChain();
+      const e = env({ AUDIT_SINK_URL: sink.url });
+      const deps = { harness: harnessConfig(), headers: await bearer(), fetcher: backendFetcher(events), env: e, now: () => NOW, log: () => {}, auditChain: chain };
+      const r = await call("soul.memory_write", { content: "cited" }, e, deps);
+      const meta = r.body.result._meta;
+      expect(meta.receipt).toBe(meta.turn.receipt);
+      expect(await verifyTurnReceipt(HMAC, "agent-emp-001", meta.turn)).toBe(true);
+      const last = sink.received[sink.received.length - 1];
+      expect(last.turn_receipt).toBe(meta.turn.receipt);
+      expect(meta.audit).toEqual({ seq: last.seq, prev: last.prev, receipt: last.receipt });
+      // A chain entry carrying a turn receipt the relay did not issue fails verification, even
+      // when its chained HMAC and hash were made over that bad value.
+      const forged = new AuditChain();
+      const bad = [];
+      await forged.append(HMAC, { ...last, outcome: "ok" }, async (x) => { bad.push(x); return true; });
+      expect(await verifyChain(bad, forged.head(), HMAC)).toEqual({ ok: true });
+      const tampered = { ...bad[0], turn_receipt: "0".repeat(64) };
+      tampered.receipt = await issueReceipt(HMAC, receiptFields(tampered));
+      const head = { seq: 1, head: await entryHash(tampered) };
+      expect((await verifyChain([tampered], head, HMAC)).reason).toBe("turn_receipt_invalid");
+    } finally {
+      sink.server.close();
+    }
   });
 
   it("concurrent calls do not fork the chain", async () => {

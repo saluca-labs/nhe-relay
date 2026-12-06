@@ -151,7 +151,7 @@ Read tools are receipted once, after the call, and return their result flagged w
 refuses (nothing was changed).
 
 **2. The receipts form a real hash chain, verifiable from the head.** Each entry is
-`{entity_id, session_hash, tool, outcome, ts, seq, prev, receipt}`. `prev` is the SHA-256 entry
+`{entity_id, session_hash, tool, outcome, ts, turn_receipt, seq, prev, receipt}`. `prev` is the SHA-256 entry
 hash of the previous entry (64 zeros for the first), `seq` counts from 1, and the HMAC receipt
 covers every field including `seq` and `prev`. `verifyChain(entries, head, key)` walks from the
 head hash down to genesis, recomputing each entry hash and checking each HMAC; a removed entry
@@ -174,7 +174,7 @@ starts a new chain at seq 1; the sink is the durable record. Without `AUDIT_SINK
 entries are linked and the head advances, but the entries themselves are not kept anywhere, so
 only the head is provable. A production install must set `AUDIT_SINK_URL`.
 
-Tested in `test/audit-receipt-chain.test.js` (8 tests) with a real local HTTP sink (a real
+Tested in `test/audit-receipt-chain.test.js` (9 tests) with a real local HTTP sink (a real
 socket), each shown RED on a planted fault first:
 - Sink returns 500 for soul.memory_write: soul-svc is never called, the call is refused, the
   head stays at seq 0. Sink accepts: the order is intent receipt, write, outcome receipt.
@@ -191,9 +191,19 @@ socket), each shown RED on a planted fault first:
   removed from `src/index.js`: RED.
 - `test/audit-sink.test.js` (3 tests) still covers delivery; its HMAC check now covers `seq`
   and `prev`.
-- Five mutants in `tools/guard-mutations.mjs` (`node tools/guard-mutations.mjs T1.00`): write
+- The turn receipt is in the chain (merged with T3.05's walkthrough): each entry also carries
+  `turn_receipt`, the HMAC over `{entity_id, session_hash, tool, outcome, ts}` that
+  `walkthrough.js` verifies when a harness cites `_meta.turn` in `soul.walkthrough`; the chained
+  `receipt` and the entry hash cover it, and `verifyChain` checks it. A call answers
+  `_meta: {receipt, turn, audit: {seq, prev, receipt}}`, where `receipt` and `turn.receipt` are
+  the turn receipt. Test: the cited `_meta.turn` verifies with `verifyTurnReceipt` and equals
+  the sink entry's `turn_receipt`, and an entry with a turn receipt the relay did not issue
+  fails with `turn_receipt_invalid`. Planted faults: the chain's turn receipt computed over
+  other fields (RED, 4 tests) and `verifyChain` skipping the turn receipt (RED, 1 test).
+- Seven mutants in `tools/guard-mutations.mjs` (`node tools/guard-mutations.mjs T1.00`): write
   before the intent receipt, undelivered intent not refusing, previous-hash link dropped, head
-  advancing on a refused delivery, route unwired. All five killed.
+  advancing on a refused delivery, route unwired, turn receipt not the walkthrough one,
+  `verifyChain` skipping the turn receipt. All seven killed.
 
 ### Trusted proxy IP resolution (checks A and B)
 

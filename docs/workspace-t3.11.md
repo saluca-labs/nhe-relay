@@ -62,7 +62,10 @@ Three tools exposed to harnesses:
 
 - `soul.workspace_create` - seal a workspace creation
 - `soul.workspace_reuse` - seal a workspace reuse (with the leftover rule check)
-- `soul.workspace_clean` - seal a workspace cleanup
+- `soul.workspace_clean` - seal a workspace cleanup. It needs the task's sealed walkthrough and its
+  receipt (`walkthrough`, `walkthrough_receipt`, from `soul.walkthrough`), for the same task and
+  entity, and refuses unless it verifies: every task ends with a walkthrough (T3.05). The library
+  function `cleanWorkspace()` does not check this; the MCP handler does.
 
 Each returns `{ workspace, receipt }` where `workspace` is the sealed revision and `receipt`
 is the HMAC receipt.

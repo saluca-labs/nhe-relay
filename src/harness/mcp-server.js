@@ -20,9 +20,8 @@ import { TOOLS, findTool, PROTOCOL_VERSION, SOUL_LOCAL, soulCallParams } from ".
 import { findEmployee } from "./config.js";
 import { hasGrant } from "./grants.js";
 import { decide } from "./tiresias-decision.js";
-import { keyedId } from "../chain.js";
 import { defaultAuditChain } from "./audit-chain.js";
-import { createWalkthrough } from "./walkthrough.js";
+import { createWalkthrough, verifyWalkthrough, turnReceiptFields, isLocalSoulUrl, walkthroughStoreParams } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
 
@@ -185,6 +184,7 @@ export async function handleMcp(request, env, deps) {
  * Handle soul.workspace_create, soul.workspace_reuse and soul.workspace_clean locally
  * (D21 item 6). The workspace lifecycle is sealed into the relay own chain, like the
  * walkthrough and the plan. The relay stores nothing; the caller holds each sealed revision.
+ * Cleaning needs a verified walkthrough for the same task (D21 item 1).
  */
 async function handleWorkspace(toolName, args, env, identity) {
   const hmacKey = env.RELAY_HMAC_KEY;
@@ -224,6 +224,16 @@ async function handleWorkspace(toolName, args, env, identity) {
   if (toolName === "soul.workspace_clean") {
     if (args.workspace?.entity_id !== identity.entityId)
       throw new Error("workspace belongs to another entity");
+    // Every task ends with a walkthrough (D21 item 1): the workspace of a task is not cleaned
+    // (the task is not closed) until a sealed walkthrough for that same task and entity is
+    // shown and verifies. Any outcome closes it, no_evidence included; only done means done.
+    const w = args.walkthrough;
+    if (typeof w !== "object" || w === null)
+      throw new Error("a sealed walkthrough for this task is required to clean its workspace");
+    if (w.entity_id !== identity.entityId || w.task_id !== args.workspace?.task_id)
+      throw new Error("the walkthrough is for another task or entity");
+    if (!(await verifyWalkthrough(hmacKey, w, args.walkthrough_receipt)))
+      throw new Error("the walkthrough does not verify");
     const { plan, receipt } = await cleanWorkspace(hmacKey, args.workspace, args.receipt, {
       entity_id: identity.entityId
     });
@@ -256,9 +266,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   const policyDecision = await decide(deps, harness, identity, toolName, args);
   if (policyDecision.action !== "proceed") {
     const supervised = policyDecision.action === "request_approval";
-    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, supervised ? "supervised" : "denied");
-    const meta = { receipt };
-    if (delivery === "failed") meta.receipt_delivery = "failed";
+    const { meta } = await receiptFor(env, deps, identity, toolName, supervised ? "supervised" : "denied");
     return {
       status: 200,
       body: {
@@ -278,9 +286,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   // 1b. Grant check: the employee's grants must authorise this tool.
   const emp = findEmployee(harness, identity.employeeId);
   if (!emp || !hasGrant(emp.grants, toolName)) {
-    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "denied");
-    const meta = { receipt };
-    if (delivery === "failed") meta.receipt_delivery = "failed";
+    const { meta } = await receiptFor(env, deps, identity, toolName, "denied");
     return {
       status: 200,
       body: {
@@ -310,7 +316,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           result: {
             isError: true,
             content: [{ type: "text", text: "Receipt delivery to audit sink failed; call refused before it ran (cannot tell is a refusal)." }],
-            _meta: { receipt: intent.receipt, receipt_delivery: "failed" }
+            _meta: intent.meta
           }
         }
       };
@@ -322,9 +328,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   try {
     result = await dispatchTool(toolName, args, env, deps, identity, harness);
   } catch (e) {
-    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "error");
-    const meta = { receipt };
-    if (delivery === "failed") meta.receipt_delivery = "failed";
+    const { meta } = await receiptFor(env, deps, identity, toolName, "error");
     return {
       status: 200,
       body: {
@@ -342,9 +346,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   // A backend that answers isError (soul-svc's "unknown tool", its foreign-identity refusal) is an
   // error turn, not a success: it is passed on as isError and receipted as "error".
   if (result.isError === true) {
-    const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "error");
-    const meta = { receipt };
-    if (delivery === "failed") meta.receipt_delivery = "failed";
+    const { meta } = await receiptFor(env, deps, identity, toolName, "error");
     return {
       status: 200,
       body: { jsonrpc: "2.0", id, result: { isError: true, content: result.content ?? [], _meta: meta } }
@@ -355,9 +357,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   // already in the chain, and the call has run: if this outcome receipt fails to deliver, the
   // result is still returned (refusing now would not undo the change, and an agent told "error"
   // would repeat a change that already landed), flagged receipt_delivery "failed".
-  const { receipt, delivery } = await receiptFor(env, deps, identity, toolName, "ok");
-  const meta = { receipt };
-  if (delivery === "failed") meta.receipt_delivery = "failed";
+  const { meta } = await receiptFor(env, deps, identity, toolName, "ok");
 
   if (result.structuredContent) {
     return {
@@ -390,27 +390,26 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
 }
 
 /**
- * Issue a receipt for a tool call and append it to the audit chain (audit-chain.js). The
- * receipt is an HMAC over the tool name, the entity id, the outcome, the chain position (seq)
- * and the previous entry's hash (prev), so it is verifiable without storing content and a
- * removed or altered receipt breaks the chain.
+ * Issue a receipt for a tool call and append it to the audit chain (audit-chain.js). Each
+ * chain entry carries two HMACs: `turn_receipt`, over the tool name, the entity id, the
+ * outcome and the time (the fields walkthrough.js verifies a turn receipt against,
+ * turnReceiptFields), and `receipt`, over those fields, the turn receipt, the chain position
+ * (seq) and the previous entry's hash (prev), so a removed or altered entry breaks the chain.
  *
  * When AUDIT_SINK_URL is configured, the entry is POSTed to the sink and the chain head only
  * advances when the sink accepts it (2xx); otherwise delivery is "failed" and the caller
  * decides (a non-read tool is refused before it runs). Without a sink the entry is committed
  * to the relay's own chain, readable at GET /v1/audit/head.
+ *
+ * Returns { meta, delivery }. meta is the _meta block: { receipt, turn: { tool, outcome, ts,
+ * receipt }, audit: { seq, prev, receipt }, receipt_delivery? }. receipt and turn.receipt are
+ * the turn receipt (`turn` is what a harness cites in soul.walkthrough turn_receipts,
+ * verbatim); audit is the entry's place in the chain.
  */
 async function receiptFor(env, deps, identity, toolName, outcome) {
   const key = env.RELAY_HMAC_KEY;
-  const sessionHash = await keyedId(key, "harness", identity.entityId);
   const ts = Math.floor((deps.now ? deps.now() : Date.now()) / 1000);
-  const fields = {
-    entity_id: identity.entityId,
-    session_hash: sessionHash,
-    tool: toolName,
-    outcome,
-    ts
-  };
+  const fields = await turnReceiptFields(key, identity.entityId, { tool: toolName, outcome, ts });
   const chain = deps.auditChain ?? defaultAuditChain;
   const sinkUrl = env.AUDIT_SINK_URL;
   const deliver = async (entry) => {
@@ -427,7 +426,14 @@ async function receiptFor(env, deps, identity, toolName, outcome) {
     return resp.ok === true;
   };
   const { entry, delivered } = await chain.append(key, fields, deliver);
-  return { receipt: entry.receipt, seq: entry.seq, prev: entry.prev, delivery: delivered ? "ok" : "failed" };
+  const delivery = delivered ? "ok" : "failed";
+  const meta = {
+    receipt: entry.turn_receipt,
+    turn: { tool: toolName, outcome, ts, receipt: entry.turn_receipt },
+    audit: { seq: entry.seq, prev: entry.prev, receipt: entry.receipt }
+  };
+  if (delivery === "failed") meta.receipt_delivery = "failed";
+  return { meta, delivery };
 }
 
 /**
@@ -451,17 +457,23 @@ export async function handleAuditHead(env, deps) {
 
 
 /**
- * Handle soul.walkthrough locally (D21 item 1). Creates a sealed walkthrough artifact
- * with a digest over its content and an HMAC receipt tying it to the relay key. The
- * artifact is returned to the caller; the relay stores nothing.
+ * Handle soul.walkthrough (D21 item 1). The relay seals the artifact (walkthrough.js: every
+ * turn receipt re-verified, hashed into the task's turn chain, digest and receipt), then
+ * stores it in the configured soul-svc with soul_memory_write before it answers. The store
+ * goes to a LOCAL soul-svc only (isLocalSoulUrl, the sovereignty rule); a soul-svc that is not
+ * local, or a write that fails, fails the call, so no walkthrough is reported that was not
+ * stored. Identity comes from the bearer token, never from the arguments.
  *
- * If the evidence block is empty, the outcome is forced to "no_evidence", and
- * isDone("no_evidence") is false, so a task with no evidence is never reported as done.
+ * With no attested evidence the outcome is "no_evidence", which is never done.
  */
-async function handleWalkthrough(args, env, identity) {
+async function handleWalkthrough(args, env, deps, identity, harness) {
   const hmacKey = env.RELAY_HMAC_KEY;
   if (typeof hmacKey !== "string" || hmacKey.length === 0)
     throw new Error("RELAY_HMAC_KEY not configured");
+  const cfg = harness.soul;
+  if (!cfg) throw new Error("soul backend not configured");
+  if (!isLocalSoulUrl(cfg.url))
+    throw new Error("walkthrough not stored: soul-svc is not local (sovereignty rule)");
 
   const { artifact, receipt } = await createWalkthrough(hmacKey, {
     employeeId: identity.employeeId,
@@ -470,13 +482,21 @@ async function handleWalkthrough(args, env, identity) {
     summary: args.summary,
     files_touched: args.files_touched,
     command_output: args.command_output,
+    screenshots: args.screenshots,
     turn_receipts: args.turn_receipts,
-    requested_outcome: args.requested_outcome
+    requested_outcome: args.requested_outcome,
+    ts: Math.floor((deps.now ? deps.now() : Date.now()) / 1000)
   });
 
+  const params = walkthroughStoreParams(args.session_id, artifact, receipt);
+  const stored = await soulCall(cfg, env, params, deps.fetcher);
+  if (stored.isError === true)
+    throw new Error("walkthrough not stored: soul-svc refused the write");
+
+  const out = { artifact, receipt, stored: { backend: "soul-svc", tool: params.name, session_id: params.arguments.session_id } };
   return {
-    structuredContent: { artifact, receipt },
-    content: [{ type: "text", text: JSON.stringify({ artifact, receipt }) }]
+    structuredContent: out,
+    content: [{ type: "text", text: JSON.stringify(out) }]
   };
 }
 
@@ -525,13 +545,14 @@ async function handlePlan(toolName, args, env, identity) {
 async function dispatchTool(toolName, args, env, deps, identity, harness) {
   // The soul.* tools in SOUL_LOCAL (tools.js) are handled inside the relay and never
   // forwarded to soul-svc: soul-svc has no such tools (contracts/soul-mcp/tools.json).
-  //  - soul.walkthrough: the relay seals the artifact into its own chain.
+  //  - soul.walkthrough: the relay seals the artifact into the task turn chain, then stores
+  //    it in the local soul-svc through soul_memory_write (handleWalkthrough).
   //  - soul.plan_post, soul.plan_revise: the plan is sealed into the relay's own chain.
   //    Comment and Proceed are not harness tools.
   //  - soul.workspace_*: the workspace lifecycle is sealed into the relay's own chain.
   // A name in SOUL_LOCAL without a local handler fails closed; it is never forwarded.
   if (SOUL_LOCAL.includes(toolName)) {
-    if (toolName === "soul.walkthrough") return await handleWalkthrough(args, env, identity);
+    if (toolName === "soul.walkthrough") return await handleWalkthrough(args, env, deps, identity, harness);
     if (toolName === "soul.plan_post" || toolName === "soul.plan_revise") {
       return await handlePlan(toolName, args, env, identity);
     }
@@ -561,14 +582,17 @@ async function dispatchTool(toolName, args, env, deps, identity, harness) {
 async function callSoulBackend(toolName, args, env, deps, identity, harness) {
   const cfg = harness.soul;
   if (!cfg) throw new Error("soul backend not configured");
+  return soulCall(cfg, env, soulCallParams(toolName, args), deps.fetcher);
+}
+
+/** One soul-svc tools/call with the relay credential, over the configured transport. */
+async function soulCall(cfg, env, params, fetcher) {
   const auth = {};
   const key = env[cfg.secret];
   if (key) auth.authorization = `Bearer ${key}`;
-
-  const params = soulCallParams(toolName, args);
   const msg = cfg.transport === "sse"
-    ? await soulSseCall(cfg, auth, params, deps.fetcher)
-    : await soulHttpCall(cfg, auth, params, deps.fetcher);
+    ? await soulSseCall(cfg, auth, params, fetcher)
+    : await soulHttpCall(cfg, auth, params, fetcher);
   return soulResult(msg);
 }
 
