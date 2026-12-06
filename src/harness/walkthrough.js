@@ -318,7 +318,7 @@ export async function verifyWalkthrough(hmacKey, artifact, receipt) {
   // 3. Receipt over the root.
   if (!(await checkReceipt(hmacKey, walkthroughReceiptFields(artifact), receipt))) return false;
 
-  // 4. The no-evidence invariant.
+// 4. The no-evidence invariant.
   if (artifact.outcome !== computeOutcome(ev, artifact.outcome)) return false;
 
   return true;
