@@ -4,8 +4,10 @@ This guide shows how to connect an employee AI coding harness to the customer re
 brokers soul-svc (memory, identity, session), Asphodel knowledge, and Tiresias policy.
 
 Every model call is decided by Tiresias. Every turn is receipted (the relay issues a chained
-HMAC receipt for each tool call). The relay stores nothing: the token is stateless, the receipt
-is verifiable without storing content.
+HMAC receipt for each tool call). The relay keeps no state of its own: the token is stateless, the
+receipt is verifiable without storing content. The one write it makes is the task walkthrough
+(`soul.walkthrough`, D21 item 1), which it stores in the configured soul-svc only when that soul-svc
+is local (docs/walkthrough-t3.05.md).
 
 ## Prerequisites
 
@@ -159,7 +161,8 @@ The relay forwards `soul.session_init`, `soul.memory_search`, `soul.memory_write
 `soul.identity` to the soul-svc MCP server under soul-svc's own tool names (the second column above).
 The name map is explicit in `src/harness/tools.js` (`SOUL_FORWARD`); soul-svc answers
 `unknown tool` to any other name. The other `soul.*` tools (walkthrough, plan, workspace) are handled
-inside the relay and never reach soul-svc. The soul-svc side is pinned in
+inside the relay and are never forwarded under their own name; `soul.walkthrough` then stores its
+sealed artifact with soul-svc's `soul_memory_write` (a local soul-svc only). The soul-svc side is pinned in
 `contracts/soul-mcp/tools.json` (from soul-svc `mcp_server.py`); `test/soul-contract.test.js` fails
 when a forwarded tool maps to a name that file does not list.
 
