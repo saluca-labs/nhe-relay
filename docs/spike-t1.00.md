@@ -342,17 +342,19 @@ is Tiresias's decision API (W4), not the relay.
 - `src/harness/audit-chain.js` (new): the hash-chained audit log, `verifyChain`
 - `src/index.js`, `host/server.js` (modified): `GET /v1/audit/head` route, one `AuditChain` per server
 - `test/audit-receipt-chain.test.js` (new): 8 tests for the three gaps of the 2026-12-05 re-brief
-- `tools/guard-mutations.mjs` (modified): five T1.00 mutants, optional name filter
+- `tools/guard-mutations.mjs` (modified): seven T1.00 mutants, optional name filter; the run logic is exported (`runGuards`, `killedBy`, `tail`, `pattern`) and runs only as the entry point
+- `test/guard-mutations.test.js` (new): 9 tests that drive the mutation runner on a scratch project (2026-12-06 re-brief: its off-by-one mutant survived). Each was shown red on 12 planted faults in the runner (empty-filter check, fail count, tail length, summary count, exit code, argv index, NODE_TEST_CONTEXT kept, survivor and CANNOT TELL not counted, exit status ignored, file not restored, entry guard off)
 - `docs/spike-t1.00.md` (new): this report
 
 ## How to re-check
 
 ```bash
-node --test                                    # 537 tests, 0 failures
+node --test                                    # 542 tests, 0 failures
 node --test test/server.test.js                # 15 tests (check A)
 grep -n x-forwarded-for host/server.js         # header read only inside isTrustedProxy (check B)
 node --test test/audit-receipt-chain.test.js test/audit-sink.test.js   # 11 tests (check C)
-node tools/guard-mutations.mjs T1.00           # the five audit-chain mutants, all killed
+node tools/guard-mutations.mjs T1.00           # the seven audit-chain mutants, all killed
+node --test test/guard-mutations.test.js       # 9 tests of the mutation runner itself
 node host/server.js                             # starts on 127.0.0.1:8787
 curl http://127.0.0.1:8787/health              # {"ok":true,"service":"nhe-relay",...}
 ```

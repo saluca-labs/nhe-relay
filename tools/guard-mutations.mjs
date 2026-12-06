@@ -5,10 +5,14 @@
 // one failing test under `node --test`. Restores every file afterwards, even on error.
 // Usage: node tools/guard-mutations.mjs [name-filter]   (exit 1 if any mutant survives or cannot be applied)
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+// The run logic is exported so test/guard-mutations.test.js can drive it on a scratch project.
 
-const MUTANTS = [
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+export const MUTANTS = [
   { name: "kill switch removed", file: "src/relay.js", from: 'if (env.RELAY_ENABLED !== "yes") return "kill_switch";', to: "" },
   { name: "receipt check removed", file: "src/relay.js", from: 'if (!valid) return keep("chain_receipt", 400);', to: "" },
   { name: "injection screen removed", file: "src/relay.js", from: 'if (screenInjection(req.player_text) || containsUrl(req.player_text)) return keep("screened");', to: "" },
@@ -91,41 +95,71 @@ const MUTANTS = [
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
 // line (a guard split over two lines) is still found.
-function pattern(from) {
+export function pattern(from) {
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
-// An optional argument keeps only the mutants whose name contains it (e.g. "T1.00").
-const only = process.argv[2];
-const selected = only ? MUTANTS.filter((m) => m.name.includes(only)) : MUTANTS;
-if (selected.length === 0) {
-  console.log(`no mutant name contains ${only}`);
-  process.exit(1);
+/** Runs `node --test` in `root`. NODE_TEST_CONTEXT is dropped so a run started from inside a test still reports TAP. */
+export function runTests(root) {
+  const env = { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { cwd: root, encoding: "utf8", env });
+  return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
 }
-let bad = 0;
-for (const m of selected) {
-  const orig = readFileSync(m.file, "utf8");
-  const re = pattern(m.from);
-  if (!re.test(orig)) {
-    console.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
-    bad++;
-    continue;
+
+/** The number of failed tests in a run that exited non-zero; 0 for a clean exit or no TAP summary. */
+export function killedBy(status, out) {
+  const failed = /^# fail (\d+)/m.exec(out);
+  return status !== 0 && failed ? Number(failed[1]) : 0;
+}
+
+/** The last 12 lines of a run's output, shown under a survivor. */
+export function tail(out) {
+  return out.split("\n").slice(-12).join("\n");
+}
+
+/**
+ * Applies each selected mutant to its file under `root`, runs the tests, and restores the file.
+ * An optional `only` keeps the mutants whose name contains it (e.g. "T1.00").
+ * Returns the exit code: 0 when every selected mutant was killed, 1 otherwise.
+ */
+export function runGuards(mutants, only, root, log = console.log) {
+  const selected = only ? mutants.filter((m) => m.name.includes(only)) : mutants;
+  if (selected.length === 0) {
+    log(`no mutant name contains ${only}`);
+    return 1;
   }
-  try {
-    writeFileSync(m.file, orig.replace(re, () => m.to));
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" } });
-    const out = (r.stdout ?? "") + (r.stderr ?? "");
-    const failed = /^# fail (\d+)/m.exec(out);
-    if (r.status !== 0 && failed && Number(failed[1]) > 0) console.log(`killed       ${m.name}: ${failed[1]} test(s) failed`);
-    else {
-      console.log(`SURVIVED     ${m.name} (exit ${r.status})`);
-      console.log(out.split("\n").slice(-12).join("\n"));
+  let bad = 0;
+  for (const m of selected) {
+    const path = join(root, m.file);
+    const orig = readFileSync(path, "utf8");
+    const re = pattern(m.from);
+    if (!re.test(orig)) {
+      log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
       bad++;
+      continue;
     }
-  } finally {
-    writeFileSync(m.file, orig);
+    try {
+      writeFileSync(path, orig.replace(re, () => m.to));
+      const r = runTests(root);
+      const failed = killedBy(r.status, r.out);
+      if (failed > 0) log(`killed       ${m.name}: ${failed} test(s) failed`);
+      else {
+        log(`SURVIVED     ${m.name} (exit ${r.status})`);
+        log(tail(r.out));
+        bad++;
+      }
+    } finally {
+      writeFileSync(path, orig);
+    }
   }
+  log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
+  return bad === 0 ? 0 : 1;
 }
-console.log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
-process.exit(bad === 0 ? 0 : 1);
+
+// Run only as the entry point, so the tests can import the logic. argv[1] is compared as a file
+// URL (see host/server.js for why a string join fails on Windows).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exit(runGuards(MUTANTS, process.argv[2], process.cwd()));
+}
