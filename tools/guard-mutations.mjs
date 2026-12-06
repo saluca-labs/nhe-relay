@@ -3,7 +3,7 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Usage: node tools/guard-mutations.mjs [name-filter]   (exit 1 if any mutant survives or cannot be applied)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -64,6 +64,11 @@ const MUTANTS = [
   { name: "SOUL_LOCAL tools forwarded to soul-svc (T2.14)", file: "src/harness/mcp-server.js", from: "if (SOUL_LOCAL.includes(toolName)) {", to: "if (false) {" },
   { name: "backend isError reported as success (T2.14)", file: "src/harness/mcp-server.js", from: "if (result.isError === true) {", to: "if (false) {" },
   { name: "soul /sse url accepted with the http transport (T2.14)", file: "src/harness/config.js", from: 'if (transport !== "sse" && /\\/sse\\/?$/.test(new URL(base.url).pathname))', to: "if (false)" },
+  { name: "audit: write runs before its intent receipt is delivered (T1.00)", file: "src/harness/mcp-server.js", from: "if (!isReadTool(toolName)) {\n    const intent", to: "await dispatchTool(toolName, args, env, deps, identity, harness);\n  if (!isReadTool(toolName)) {\n    const intent" },
+  { name: "audit: undelivered intent receipt does not refuse the write (T1.00)", file: "src/harness/mcp-server.js", from: 'if (intent.delivery === "failed") {', to: "if (false) {" },
+  { name: "audit: previous-hash link dropped (T1.00)", file: "src/harness/audit-chain.js", from: "const draft = { ...fields, seq: this.seq + 1, prev: this.hash };", to: "const draft = { ...fields, seq: this.seq + 1, prev: AUDIT_GENESIS };" },
+  { name: "audit: head advances on a refused delivery (T1.00)", file: "src/harness/audit-chain.js", from: "if (delivered) {", to: "if (true) {" },
+  { name: "audit: /v1/audit/head route unwired (T1.00)", file: "src/index.js", from: 'if (url.pathname === "/v1/audit/head" && request.method === "GET") {', to: "if (false) {" },
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
@@ -76,8 +81,15 @@ function pattern(from) {
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
+// An optional argument keeps only the mutants whose name contains it (e.g. "T1.00").
+const only = process.argv[2];
+const selected = only ? MUTANTS.filter((m) => m.name.includes(only)) : MUTANTS;
+if (selected.length === 0) {
+  console.log(`no mutant name contains ${only}`);
+  process.exit(1);
+}
 let bad = 0;
-for (const m of MUTANTS) {
+for (const m of selected) {
   const orig = readFileSync(m.file, "utf8");
   const re = pattern(m.from);
   if (!re.test(orig)) {
@@ -100,5 +112,5 @@ for (const m of MUTANTS) {
     writeFileSync(m.file, orig);
   }
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
+console.log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
 process.exit(bad === 0 ? 0 : 1);
