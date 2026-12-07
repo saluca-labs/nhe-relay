@@ -102,6 +102,11 @@ function validateTiresias(raw) {
  * the shared HMAC key the approval channel uses to sign decisions and the relay uses to verify
  * them, `agent` is the registry agent slug, and `site` is this relay site when its credential
  * is bound to one. url, secret, signing_key and agent are all required.
+ *
+ * The config holds only the NAME of the signing-key env var, never its value, so the key's
+ * strength (at least 32 characters, at least 10 distinct ones) is enforced where the value is
+ * read: verifyApproval in approval-channel.js refuses every approval under a weak key
+ * ("approval_signing_key_weak"), and nothing runs.
  */
 function validateApproval(raw) {
   const where = "harness.approval";

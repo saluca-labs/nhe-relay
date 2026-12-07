@@ -15,6 +15,13 @@
 //   RELAY_ENABLED   - "yes" to accept traffic (ships off)
 //   NHE_RELAY_PORT  - TCP port to listen on (falls back to PORT, then errors out)
 //
+// Optional environment:
+//   NHE_RELAY_APPROVAL_JOURNAL - path of the run-once journal for supervised approvals (T1.16).
+//                    Put it on a persistent volume. Unset: every approved supervised call is
+//                    refused ("approval_run_once_not_durable"), because an in-memory counter
+//                    would forget redeemed approval ids on restart. One relay process per journal:
+//                    a second process on the same journal is refused ("..._store_locked").
+//
 // Provider secrets (e.g. LLM_KEY) are read from process.env at call time, same as Worker secrets.
 // The config file (relay.config.js) names which secret each provider needs.
 
@@ -142,7 +149,7 @@ export function createServer(opts = {}) {
     const port = opts.port ?? resolvePort(process.env);
     const host = opts.host ?? process.env.HOST ?? "127.0.0.1";
     const env = opts.env ?? buildEnv(process.env);
-    const limiter = opts.limiter ?? new LocalLimiter();
+    const limiter = opts.limiter ?? new LocalLimiter({ journalPath: env.NHE_RELAY_APPROVAL_JOURNAL });
 
     if (!env.LIMITER) env.LIMITER = makeLimiterBinding(limiter);
 

@@ -3,7 +3,7 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Usage: node tools/guard-mutations.mjs [--only <text>]   (exit 1 if any mutant survives or cannot be applied)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -77,6 +77,18 @@ const MUTANTS = [
   { name: "T1.16 A15: Worker entry does not give /mcp the run-once store", file: "src/index.js", from: "take: deps.take,", to: "" },
   { name: "T1.16 A16: signed _approval token left in the forwarded arguments", file: "src/harness/mcp-server.js", from: "delete args._approval;", to: "" },
   { name: "T1.16 A17: relay signed-message format drifts from the golden contract", file: "src/harness/approval-channel.js", from: "kind: APPROVAL_KIND,", to: 'kind: "nhe-relay/approval2",' },
+  { name: "T1.16 R1: acting employee binding check removed", file: "src/harness/approval-channel.js", from: 'if (typeof identity.employeeId !== "string" || identity.employeeId.length === 0 || approval.acting_as !== identity.employeeId)', to: "if (false)" },
+  { name: "T1.16 R2: acting_as left out of the signed message", file: "src/harness/approval-channel.js", from: "acting_as: actingAs,", to: "" },
+  { name: "T1.16 R3: in-memory limiter allowed to redeem approvals", file: "src/local-limiter.js", from: 'this.onceRefusal = this.journalPath ? null : "run_once_not_durable";', to: "this.onceRefusal = null;" },
+  { name: "T1.16 R4: redemption not written to the journal", file: "src/local-limiter.js", from: "this.appendJournal(entries);", to: "" },
+  { name: "T1.16 R5: journal not read back at start", file: "src/local-limiter.js", from: "this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));", to: "" },
+  { name: "T1.16 R6: a second limiter in this process takes a held journal", file: "src/local-limiter.js", from: "if (heldHere.has(lockPath)) {", to: "if (false) {" },
+  { name: "T1.16 R7: a lock held by another live process is taken over", file: "src/local-limiter.js", from: "const stale = owner === process.pid || !pidAlive(owner);", to: "const stale = true;" },
+  { name: "T1.16 R8: concurrent takes not serialized", file: "src/local-limiter.js", from: "const run = this.queue.then(() => this.takeNow(rules));", to: "const run = this.takeNow(rules);" },
+  { name: "T1.16 R9: Node host gives the limiter no journal", file: "host/server.js", from: "new LocalLimiter({ journalPath: env.NHE_RELAY_APPROVAL_JOURNAL })", to: "new LocalLimiter()" },
+  { name: "T1.16 R10: weak signing key accepted", file: "src/harness/approval-channel.js", from: "if (!signingKeyStrong(signingKey))", to: "if (false)" },
+  { name: "T1.16 R11: conformance check accepts a non-idempotent channel", file: "tools/approval-conformance.mjs", from: "id1 !== null && id2 === id1", to: "id1 !== null" },
+  { name: "T1.16 R12: conformance check accepts any signing input", file: "tools/approval-conformance.mjs", from: '.digest("hex") === a.signature;', to: '.digest("hex").length === 64;' },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
@@ -86,8 +98,13 @@ function pattern(from) {
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
+// --only <text>: run only the mutants whose name contains <text> (e.g. --only "T1.16").
+const oi = process.argv.indexOf("--only");
+const only = oi >= 0 ? process.argv[oi + 1] ?? "" : null;
+const selected = only === null ? MUTANTS : MUTANTS.filter((m) => m.name.includes(only));
+
 let bad = 0;
-for (const m of MUTANTS) {
+for (const m of selected) {
   const orig = readFileSync(m.file, "utf8");
   const re = pattern(m.from);
   if (!re.test(orig)) {
@@ -110,5 +127,9 @@ for (const m of MUTANTS) {
     writeFileSync(m.file, orig);
   }
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
+if (selected.length === 0) {
+  console.log(`no mutant matches --only ${only}`);
+  bad++;
+}
+console.log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
 process.exit(bad === 0 ? 0 : 1);

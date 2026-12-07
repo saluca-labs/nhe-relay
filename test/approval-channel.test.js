@@ -17,6 +17,7 @@ import {
 } from "../src/harness/approval-channel.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import { LocalLimiter } from "../src/local-limiter.js";
+import { durableLimiter, journalPath } from "./support/durable-limiter.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
 import {
   redeemApproval, approvalOnceRule, APPROVAL_TTL_SEC, APPROVAL_SKEW_SEC
@@ -30,19 +31,19 @@ const enc = new TextEncoder();
 const APPROVAL_KIND = "nhe-relay/approval";
 const APPROVAL_V = 1;
 
-async function signApproval(signingKey, approvalId, decision, toolName, args, entityId, ts) {
+async function signApproval(signingKey, approvalId, decision, toolName, args, entityId, ts, actingAs = "agent-007") {
   const msg = enc.encode(canonical({
     kind: APPROVAL_KIND, v: APPROVAL_V,
     approval_id: approvalId, decision,
     tool: { name: toolName, arguments: args },
-    entity_id: entityId, ts
+    entity_id: entityId, acting_as: actingAs, ts
   }));
   const key = await crypto.subtle.importKey("raw", enc.encode(signingKey), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sigBuf = await crypto.subtle.sign("HMAC", key, msg);
   const sigHex = Array.from(new Uint8Array(sigBuf)).map(b => b.toString(16).padStart(2, "0")).join("");
   return {
     contract: APPROVAL_CONTRACT, approval_id: approvalId, decision,
-    tool: { name: toolName, arguments: args }, entity_id: entityId, ts, signature: sigHex
+    tool: { name: toolName, arguments: args }, entity_id: entityId, acting_as: actingAs, ts, signature: sigHex
   };
 }
 
@@ -55,7 +56,7 @@ function makeProposalRequest(identity, toolName, args) {
 
 const HMAC = "test-only-hmac-key-0123456789abcdef0123456789";
 const APR_ID = ["apr_", "0123456789abcdef"].join("");
-const SIGNING_KEY = "test-approval-signing-key";
+const SIGNING_KEY = "test-only-approval-signing-key-0123456789abcdef";
 const NOW = 1_700_000_000_000;
 const NOW_SEC = Math.floor(NOW / 1000);
 const TURL = "https://tiresias.test/cp/enterprise/decision";
@@ -98,7 +99,7 @@ function world(tiresiasAnswer, approvalAnswer) {
     }
     return new Response(soulOk, { status: 200, headers: { "content-type": "application/json" } });
   };
-  const limiter = new LocalLimiter();
+  const limiter = durableLimiter();
   return { fetcher, calls, limiter, take: rules => limiter.take(rules), backendCalls: () => calls.filter(c => c.url !== TURL && c.url !== AURL) };
 }
 async function session(w, harness, e) {
@@ -551,7 +552,7 @@ describe("T1.16 ADP-6: an approval runs the call once (rework gap 1: no replay i
   });
 
   it("redeemApproval: first redemption ok, every later one approval_already_used", async () => {
-    const limiter = new LocalLimiter();
+    const limiter = durableLimiter();
     const deps = { take: rules => limiter.take(rules) };
     const a = { approval_id: APR_ID, ts: Math.floor(Date.now() / 1000) };
     expect(await redeemApproval(deps, a)).toEqual({ ok: true });
@@ -700,9 +701,9 @@ describe("T1.16 golden contract cases executed on both sides (rework gap 3)", ()
     const harness = cfg();
     const env = envObj({ APPROVAL_SIGNING_KEY: KEY });
     for (const c of signedCases) {
-      const limiter = new LocalLimiter();
+      const limiter = durableLimiter();
       const deps = { take: rules => limiter.take(rules) };
-      const identity = { employeeId: "agent-007", entityId: c.call.entity_id };
+      const identity = { employeeId: c.call.acting_as, entityId: c.call.entity_id };
       const v = await verifyApproval(env, harness, identity, c.call.tool.name, c.call.tool.arguments, c.signed_approval, c.verify_at * 1000);
       if (c.caller_must === "refuse") {
         expect([c.name, v.ok, v.reason]).toEqual([c.name, false, c.expect_reason]);

@@ -7,21 +7,25 @@
 // REAL tool name and arguments, and returns a pending approval id. The call runs only after a
 // signed approval comes back from the approval channel, never on a timeout.
 //
-// The approval is BOUND to the call it approves: the signed approval carries the tool name and
-// canonical arguments, and the relay verifies that they match the caller-supplied tool and args
-// before it proceeds. A deny or an expired approval is refused; a retry (a new tools/call with no
+// The approval is BOUND to the call it approves: the signed approval carries the tool name, the
+// canonical arguments, the entity AND the acting employee (acting_as), and the relay verifies that
+// they match this call and this caller before it proceeds. An approval issued for one employee's
+// call can never be redeemed by another employee of the same entity, even for an identical call. A deny or an expired approval is refused; a retry (a new tools/call with no
 // _approval) creates a fresh proposal with a new approval id. The approval channel unreachable is
 // a refusal, never a pass (cannot tell is never a pass).
 //
 // The caller holds the pending id and, after the human decides, the signed approval token. The
 // relay verifies the signature with a shared HMAC key (configured as an env var, read at call
-// time, never logged).
+// time, never logged). A signing key shorter than APPROVAL_SIGNING_KEY_MIN_LEN characters, or
+// with fewer than APPROVAL_SIGNING_KEY_MIN_DISTINCT distinct characters, is refused: a weak key
+// would let a guessed key forge approvals, so the relay runs nothing under it.
 //
 // Run once (ADP-6): a verified approval is REDEEMED before the call runs, in the relay's strongly
-// consistent counter store (the limiter Durable Object, or the in-process limiter on a self-hosted
-// relay), with a limit of 1 per approval id. A second presentation of the same signed approval
-// inside its TTL finds the id already used and is refused. A verified deny burns the id the same
-// way. The store unreachable is a refusal, never a run.
+// consistent, durable counter store (the limiter Durable Object; on a self-hosted relay, the
+// LocalLimiter only with a journal file it holds an exclusive lock on, see src/local-limiter.js),
+// with a limit of 1 per approval id. A second presentation of the same signed approval inside its
+// TTL finds the id already used and is refused, also after a restart. A verified deny burns the id
+// the same way. The store unreachable, or not durable, is a refusal, never a run.
 //
 // New id on retry (ADP-6): every proposal carries a fresh random proposal_nonce. The approval
 // channel is idempotent on that nonce (a network retry of the SAME proposal gets the same id) and
@@ -42,6 +46,22 @@ const APPROVAL_ID_RE = /^apr_[0-9a-f]{16}$/;
 export const APPROVAL_TTL_SEC = 600;
 /** Clock skew allowed for an approval ts in the future, in seconds. */
 export const APPROVAL_SKEW_SEC = 60;
+/** Minimum length, in characters, of the shared approval signing key. */
+export const APPROVAL_SIGNING_KEY_MIN_LEN = 32;
+/** Minimum number of distinct characters in the shared approval signing key. */
+export const APPROVAL_SIGNING_KEY_MIN_DISTINCT = 10;
+
+/**
+ * Is this signing key strong enough to verify approvals with? At least
+ * APPROVAL_SIGNING_KEY_MIN_LEN characters and APPROVAL_SIGNING_KEY_MIN_DISTINCT distinct
+ * characters (so "aaaa..." or "0101..." is refused). The value is never logged or returned.
+ * @param {unknown} key
+ * @returns {boolean}
+ */
+export function signingKeyStrong(key) {
+  if (typeof key !== "string" || key.length < APPROVAL_SIGNING_KEY_MIN_LEN) return false;
+  return new Set(key).size >= APPROVAL_SIGNING_KEY_MIN_DISTINCT;
+}
 
 /** A fresh random nonce for one proposal: 16 random bytes as 32 lowercase hex. */
 export function proposalNonce() {
@@ -118,10 +138,11 @@ export async function createProposal(deps, harness, identity, toolName, args) {
 }
 
 /**
- * The canonical message an approval signature covers. The tool name and arguments are inside,
- * so a signature that verifies proves the approval was issued for THIS exact call.
+ * The canonical message an approval signature covers. The tool name, arguments, entity and
+ * acting employee are inside, so a signature that verifies proves the approval was issued for
+ * THIS exact call by THIS employee.
  */
-function approvalMessage(approvalId, decision, toolName, args, entityId, ts) {
+export function approvalMessage(approvalId, decision, toolName, args, entityId, actingAs, ts) {
   return enc.encode(canonical({
     kind: APPROVAL_KIND,
     v: APPROVAL_V,
@@ -129,6 +150,7 @@ function approvalMessage(approvalId, decision, toolName, args, entityId, ts) {
     decision,
     tool: { name: toolName, arguments: args },
     entity_id: entityId,
+    acting_as: actingAs,
     ts
   }));
 }
@@ -141,11 +163,13 @@ async function hmacVerify(secret, msg, sigHex) {
 
 /**
  * Verify a signed approval brought by the caller. The approval must:
- *   1. carry a valid HMAC signature over (approval_id, decision, tool, entity_id, ts)
+ *   1. carry a valid HMAC signature over (approval_id, decision, tool, entity_id, acting_as, ts)
  *   2. have decision "approve" (deny or anything else is a refusal)
  *   3. bind to the exact tool name and canonical arguments of this call
  *   4. bind to the caller entity_id
- *   5. not be expired (ts within APPROVAL_TTL_SEC of now)
+ *   5. bind to the calling employee (acting_as), so another employee cannot redeem it
+ *   6. not be expired (ts within APPROVAL_TTL_SEC of now)
+ * The signing key itself must be strong (signingKeyStrong), or nothing verifies.
  *
  * Returns {ok: true} only when every check passes. Any failure is {ok: false, reason}.
  * Never throws.
@@ -156,6 +180,8 @@ export async function verifyApproval(env, harness, identity, toolName, args, app
   const signingKey = env?.[cfg.signingKey];
   if (typeof signingKey !== "string" || signingKey.length === 0)
     return { ok: false, reason: "approval_signing_key_missing" };
+  if (!signingKeyStrong(signingKey))
+    return { ok: false, reason: "approval_signing_key_weak" };
   if (typeof approval !== "object" || approval === null || Array.isArray(approval))
     return { ok: false, reason: "approval_malformed" };
   const aid = approval.approval_id;
@@ -192,9 +218,11 @@ export async function verifyApproval(env, harness, identity, toolName, args, app
     return { ok: false, reason: "approval_args_mismatch" };
   if (approval.entity_id !== identity.entityId)
     return { ok: false, reason: "approval_entity_mismatch" };
+  if (typeof identity.employeeId !== "string" || identity.employeeId.length === 0 || approval.acting_as !== identity.employeeId)
+    return { ok: false, reason: "approval_employee_mismatch" };
   if (approval.contract !== APPROVAL_CONTRACT)
     return { ok: false, reason: "approval_contract_mismatch" };
-  const msg = approvalMessage(aid, decision, toolName, args, identity.entityId, ts);
+  const msg = approvalMessage(aid, decision, toolName, args, identity.entityId, identity.employeeId, ts);
   const valid = await hmacVerify(signingKey, msg, sig);
   if (!valid)
     return { ok: false, reason: "approval_bad_signature" };
@@ -251,5 +279,9 @@ export async function redeemApproval(deps, approval) {
   }
   if (taken && taken.ok === true) return { ok: true };
   if (taken && taken.refused === "approval_once") return { ok: false, reason: "approval_already_used" };
+  // A self-hosted store that is not durable or not the single owner of its journal says why
+  // (src/local-limiter.js); still a refusal, with the precise reason.
+  if (taken && typeof taken.refused === "string" && /^run_once_(not_durable|store_locked|store_unreadable)$/.test(taken.refused))
+    return { ok: false, reason: "approval_" + taken.refused };
   return { ok: false, reason: "approval_run_once_unavailable" };
 }

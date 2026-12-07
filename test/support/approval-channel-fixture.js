@@ -27,12 +27,13 @@ function canon(v) {
 
 /**
  * Sign a decision as the approval channel does: HMAC-SHA-256 with the shared signing key over
- * canonical({kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, ts}).
+ * canonical({kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts}).
+ * acting_as is the employee the proposal was made for, so only that employee can redeem it.
  */
-export function channelSign(signingKey, { approval_id, decision, tool, entity_id, ts }) {
-  const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, ts });
+export function channelSign(signingKey, { approval_id, decision, tool, entity_id, acting_as, ts }) {
+  const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts });
   const signature = createHmac("sha256", signingKey).update(msg, "utf8").digest("hex");
-  return { contract: CONTRACT, approval_id, decision, tool, entity_id, ts, signature };
+  return { contract: CONTRACT, approval_id, decision, tool, entity_id, acting_as, ts, signature };
 }
 
 /**
@@ -78,7 +79,7 @@ export function approvalChannel(opts) {
     decide(approvalId, decision, ts) {
       const p = byId.get(approvalId);
       if (!p) throw new Error("no such proposal: " + approvalId);
-      return channelSign(opts.signingKey, { approval_id: approvalId, decision, tool: p.tool, entity_id: p.entity_id, ts });
+      return channelSign(opts.signingKey, { approval_id: approvalId, decision, tool: p.tool, entity_id: p.entity_id, acting_as: p.acting_as, ts });
     }
   };
 }

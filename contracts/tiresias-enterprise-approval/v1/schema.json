@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://saluca.com/contracts/tiresias.enterprise.approval/v1/schema.json",
   "title": "tiresias.enterprise.approval/v1",
-  "description": "Approval channel contract between nhe-relay (T1.16) and the tiresias-app-proxy approval channel (POST /cp/enterprise/approval). When Tiresias grades a tool call supervised, the relay creates a proposal here with the real tool name and arguments, and receives a pending approval id. The call runs only after a signed approval comes back. The signature is an HMAC-SHA-256 over the canonical JSON of the signed-approval fields, using a shared signing key. Transport: HTTPS POST, header Authorization: Bearer <relay credential>, JSON body = #/$defs/proposal_request. A 200 body is #/$defs/proposal_response. The signed approval (#/$defs/signed_approval) is issued out of band by the approval channel after a human decides; the caller brings it back to the relay, which verifies the signature and checks the tool and arguments match before proceeding.",
+  "description": "Approval channel contract between nhe-relay (T1.16) and the tiresias-app-proxy approval channel (POST /cp/enterprise/approval). When Tiresias grades a tool call supervised, the relay creates a proposal here with the real tool name and arguments, and receives a pending approval id. The call runs only after a signed approval comes back. The signature is an HMAC-SHA-256 over the canonical JSON of the signed-approval fields, using a shared signing key. Transport: HTTPS POST, header Authorization: Bearer <relay credential>, JSON body = #/$defs/proposal_request. A 200 body is #/$defs/proposal_response. The signed approval (#/$defs/signed_approval) is issued out of band by the approval channel after a human decides; the caller brings it back to the relay, which verifies the signature and checks the tool, arguments, entity and acting employee match before proceeding.",
   "$defs": {
     "contract": {
       "const": "tiresias.enterprise.approval/v1"
@@ -111,6 +111,7 @@
         "decision",
         "tool",
         "entity_id",
+        "acting_as",
         "ts",
         "signature"
       ],
@@ -135,6 +136,11 @@
           "type": "string",
           "minLength": 1
         },
+        "acting_as": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The employee the approval was issued for (the proposal's acting_as). Only that employee's call can redeem it."
+        },
         "ts": {
           "type": "number",
           "description": "Seconds since epoch when the decision was made (must be a safe integer)."
@@ -142,7 +148,7 @@
         "signature": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
-          "description": "HMAC-SHA-256 over canonical({kind, v, approval_id, decision, tool, entity_id, ts})."
+          "description": "HMAC-SHA-256 over canonical({kind, v, approval_id, decision, tool, entity_id, acting_as, ts}), with a shared signing key of at least 32 characters and at least 10 distinct characters."
         }
       }
     },

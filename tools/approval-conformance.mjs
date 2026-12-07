@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Saluca Labs
+
+// Conformance check for an approval channel server (tiresias.enterprise.approval/v1, T1.16).
+// The relay's own tests run the contract against a fixture; this tool runs the SAME contract
+// against a live implementation (tiresias-app-proxy POST /cp/enterprise/approval), so the server
+// side is proven by the server, not by the fixture. It checks:
+//   1. a proposal gets a 200 schema-valid pending response with an apr_ id;
+//   2. the same proposal_nonce again returns the SAME approval id (a network retry is idempotent);
+//   3. a new proposal_nonce for the identical call returns a NEW approval id (ADP-6);
+//   4. a wrong bearer credential is refused (not 200);
+//   5. with --signed <file>: a signed approval the channel issued is schema-valid and its
+//      signature is HMAC-SHA-256 over exactly the golden signing input (signed_message format).
+// Every check that cannot be done is a failure, never a pass.
+//
+// Usage:
+//   APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <url>
+//   ... plus APPROVAL_CONFORMANCE_SIGNING_KEY=<key> and --signed <signed-approval.json>
+// Secrets are read from env and never printed. Exit 0 only when every check passes.
+
+import { readFileSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { validate } from "../test/support/jschema.js";
+
+const DIR = new URL("../contracts/tiresias-enterprise-approval/v1/", import.meta.url);
+const SCHEMA = JSON.parse(readFileSync(new URL("schema.json", DIR), "utf8"));
+const GOLDEN = JSON.parse(readFileSync(new URL("golden.json", DIR), "utf8"));
+const CONTRACT = SCHEMA.$defs.contract.const;
+
+/** Canonical JSON as the contract defines it: sorted object keys, no whitespace. */
+export function canon(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
+  return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}";
+}
+
+/** The exact signing input of a signed approval (the golden signed_message). */
+export function signingInput(a) {
+  return canon({ kind: "nhe-relay/approval", v: 1, approval_id: a.approval_id, decision: a.decision, tool: a.tool, entity_id: a.entity_id, acting_as: a.acting_as, ts: a.ts });
+}
+
+const nonce = () => randomBytes(16).toString("hex");
+
+/**
+ * Run every conformance check against a live approval channel. Never throws.
+ * @param {{url: string, credential: string, fetcher?: function, signingKey?: string, signedApproval?: object}} o
+ * @returns {Promise<Array<{check: string, ok: boolean, detail: string}>>}
+ */
+export async function checkApprovalChannel(o) {
+  const fetcher = o.fetcher ?? fetch;
+  const out = [];
+  const add = (check, ok, detail = "") => out.push({ check, ok, detail });
+  const base = GOLDEN.cases.find(c => c.name === "supervised_creates_proposal").request.body;
+  async function propose(n, credential = o.credential) {
+    try {
+      const resp = await fetcher(o.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${credential}` },
+        body: JSON.stringify({ ...base, proposal_nonce: n }),
+        signal: AbortSignal.timeout(10_000)
+      });
+      let body = null;
+      try { body = await resp.json(); } catch { /* not JSON */ }
+      return { status: resp.status, body };
+    } catch (e) {
+      return { status: 0, body: null, error: e instanceof Error ? e.message : "unreachable" };
+    }
+  }
+  const idOf = r => (r.status === 200 && r.body && r.body.contract === CONTRACT && /^apr_[0-9a-f]{16}$/.test(r.body.approval_id) ? r.body.approval_id : null);
+
+  const n1 = nonce();
+  const r1 = await propose(n1);
+  const errs = r1.status === 200 ? validate(SCHEMA, { $ref: "#/$defs/proposal_response" }, r1.body) : [];
+  const id1 = idOf(r1);
+  add("proposal answered 200 with a schema-valid pending apr_ id", id1 !== null && errs.length === 0 && r1.body.status === "pending",
+    r1.status === 0 ? `unreachable: ${r1.error}` : `status ${r1.status}${errs.length ? "; " + errs.join("; ") : ""}`);
+
+  const r2 = await propose(n1);
+  const id2 = idOf(r2);
+  add("same proposal_nonce returns the same approval id", id1 !== null && id2 === id1, `first ${id1}, repeat ${id2}`);
+
+  const r3 = await propose(nonce());
+  const id3 = idOf(r3);
+  add("a new proposal_nonce returns a new approval id", id1 !== null && id3 !== null && id3 !== id1, `first ${id1}, new nonce ${id3}`);
+
+  const r4 = await propose(nonce(), "tzr_" + "0".repeat(16) + "_" + "0".repeat(64));
+  add("a wrong bearer credential is refused", r4.status !== 0 && r4.status !== 200, `status ${r4.status}`);
+
+  if (o.signedApproval !== undefined || o.signingKey !== undefined) {
+    const a = o.signedApproval;
+    const sErrs = a && typeof a === "object" ? validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, a) : ["not an object"];
+    add("the signed approval is schema-valid", sErrs.length === 0, sErrs.join("; "));
+    const key = o.signingKey;
+    let sigOk = false;
+    if (typeof key === "string" && key.length > 0 && sErrs.length === 0)
+      sigOk = createHmac("sha256", key).update(signingInput(a), "utf8").digest("hex") === a.signature;
+    add("the signature covers exactly the golden signing input", sigOk, typeof key === "string" && key ? "" : "no signing key given");
+  }
+  return out;
+}
+
+async function main(argv) {
+  const at = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
+  const url = at("--url");
+  const credential = process.env.APPROVAL_CONFORMANCE_CREDENTIAL;
+  if (!url || !credential) {
+    console.error("usage: APPROVAL_CONFORMANCE_CREDENTIAL=... node tools/approval-conformance.mjs --url <url> [--signed <file>]");
+    return 2;
+  }
+  const signedFile = at("--signed");
+  let signedApproval;
+  if (signedFile) {
+    try { signedApproval = JSON.parse(readFileSync(signedFile, "utf8")); } catch { signedApproval = null; }
+  }
+  const results = await checkApprovalChannel({ url, credential, signedApproval, signingKey: signedFile ? process.env.APPROVAL_CONFORMANCE_SIGNING_KEY ?? "" : undefined });
+  for (const r of results) console.log(`${r.ok ? "pass" : "FAIL"}  ${r.check}${r.detail ? "  (" + r.detail + ")" : ""}`);
+  return results.every(r => r.ok) ? 0 : 1;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exit(await main(process.argv.slice(2)));

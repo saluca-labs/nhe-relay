@@ -1,8 +1,8 @@
 {
   "contract": "tiresias.enterprise.approval/v1",
-  "description": "Golden cases for tiresias.enterprise.approval/v1, executed by test/approval-channel.test.js on both sides: the approval channel fixture (test/support/approval-channel-fixture.js) must reproduce every signature byte for byte, and the relay (src/harness/approval-channel.js) must reach caller_must with expect_reason. Proposal cases: the relay's request must equal request.body with {nonce} standing for a fresh 32-hex proposal_nonce, and the relay must act on the channel's answer as caller_must says. Signed cases: the relay verifies signed_approval for the call at verify_at (seconds). caller_must: create_proposal (return the pending id, do not run), refuse (do not run), proceed (run), proceed_once (run on the first presentation, refuse the second with expect_reason).",
+  "description": "Golden cases for tiresias.enterprise.approval/v1, executed by test/approval-channel.test.js on both sides: the approval channel fixture (test/support/approval-channel-fixture.js) must reproduce every signature byte for byte, and the relay (src/harness/approval-channel.js) must reach caller_must with expect_reason. Proposal cases: the relay's request must equal request.body with {nonce} standing for a fresh 32-hex proposal_nonce, and the relay must act on the channel's answer as caller_must says. Signed cases: the relay verifies signed_approval for the call (tool, entity_id and the acting employee acting_as) at verify_at (seconds). caller_must: create_proposal (return the pending id, do not run), refuse (do not run), proceed (run), proceed_once (run on the first presentation, refuse the second with expect_reason). Every signed case also carries signed_message: the exact UTF-8 bytes the HMAC covers, canonical({kind: \"nhe-relay/approval\", v: 1, approval_id, decision, tool, entity_id, acting_as, ts}) with sorted keys and no whitespace, so an approval channel implementation can compare its signing input byte for byte before it compares signatures.",
   "setup": {
-    "signing_key": "test-approval-signing-key",
+    "signing_key": "test-only-approval-signing-key-0123456789abcdef",
     "approval_id": "apr_0123456789abcdef",
     "ts": 1700000000,
     "ttl_sec": 600,
@@ -169,7 +169,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -182,9 +183,11 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "488f76f3aea59310298e9645d6a4e96285e9410129de7db1693dfd7390b96f6d"
-      }
+        "signature": "988473786be309d04d920e9f38999432810cc82233246f07fb05d90b7c3ada34"
+      },
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_replayed",
@@ -198,7 +201,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -211,10 +215,12 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "488f76f3aea59310298e9645d6a4e96285e9410129de7db1693dfd7390b96f6d"
+        "signature": "988473786be309d04d920e9f38999432810cc82233246f07fb05d90b7c3ada34"
       },
-      "note": "The same signed approval presented twice inside its TTL: the first presentation runs the call, the second is refused (run once, ADP-6)."
+      "note": "The same signed approval presented twice inside its TTL: the first presentation runs the call, the second is refused (run once, ADP-6).",
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_deny",
@@ -228,7 +234,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -241,9 +248,11 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "57cd074dde00cd8215c0ec7ad44c9c93e5807a0935e832fbae5d7990bb4ce94d"
-      }
+        "signature": "9983ca4156971289d1fbabb9b7f8ed1d892a7bb710134cca9d80d8a02c4bc9c2"
+      },
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"deny\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_wrong_tool",
@@ -257,7 +266,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -270,10 +280,12 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "7dbbbbb08bd79512f912f0284ca309e68df6fb7df172c9bc628550b8a38fbfda"
+        "signature": "dce84e030fa731d9b299862d26e63ff36ff4e41ea500e471c544a790c5c25c63"
       },
-      "note": "Validly signed, but for a different tool than the call. The relay must refuse."
+      "note": "Validly signed, but for a different tool than the call. The relay must refuse.",
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"query\":\"different\"},\"name\":\"soul.memory_search\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_wrong_args",
@@ -287,7 +299,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -300,10 +313,12 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "b140de6ee90b0f5e734fa5db0a2ea855973d5d6bf402fcaa2cf2d3b4c39ef622"
+        "signature": "25e72a42264ca99bab91eac886e92591309f2131ef4596df82dfe0410cb08358"
       },
-      "note": "Validly signed for the same tool with different arguments. The relay must refuse (the approval is bound to the call)."
+      "note": "Validly signed for the same tool with different arguments. The relay must refuse (the approval is bound to the call).",
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"tampered\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_wrong_entity",
@@ -317,7 +332,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -330,9 +346,44 @@
           }
         },
         "entity_id": "agent-emp-999",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "489c4ecfa462124afe5dcd4bf20390b7c9b11148973b4bb4c740aa4667b51da0"
-      }
+        "signature": "244e8e0824162db6fafb10848339b03e7b664356d5b1f0400afc1f6a3b4ffe6c"
+      },
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-999\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
+    },
+    {
+      "name": "signed_approval_wrong_employee",
+      "caller_must": "refuse",
+      "expect_reason": "approval_employee_mismatch",
+      "verify_at": 1700000030,
+      "call": {
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-999",
+        "acting_as": "agent-007"
+      },
+      "signed_approval": {
+        "contract": "tiresias.enterprise.approval/v1",
+        "approval_id": "apr_0123456789abcdef",
+        "decision": "approve",
+        "tool": {
+          "name": "soul.memory_write",
+          "arguments": {
+            "content": "hello"
+          }
+        },
+        "entity_id": "agent-emp-999",
+        "acting_as": "agent-008",
+        "ts": 1700000000,
+        "signature": "d0ee99338628f5f4fe6f599cbe14dc4fe9f6afa552216626086ac56d457db0dc"
+      },
+      "note": "Validly signed for the same tool, arguments and entity, but issued for another employee (acting_as). The relay must refuse: an approval is redeemable only by the employee it was issued for.",
+      "signed_message": "{\"acting_as\":\"agent-008\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-999\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_bad_signature",
@@ -346,7 +397,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -359,10 +411,12 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
         "signature": "0000000000000000000000000000000000000000000000000000000000000000"
       },
-      "tampered_signature": true
+      "tampered_signature": true,
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_expired",
@@ -376,7 +430,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -389,10 +444,12 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "488f76f3aea59310298e9645d6a4e96285e9410129de7db1693dfd7390b96f6d"
+        "signature": "988473786be309d04d920e9f38999432810cc82233246f07fb05d90b7c3ada34"
       },
-      "note": "Verified 601 s after ts, outside the 600 s TTL. The relay must refuse; a retry is a new proposal with a new approval id."
+      "note": "Verified 601 s after ts, outside the 600 s TTL. The relay must refuse; a retry is a new proposal with a new approval id.",
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     },
     {
       "name": "signed_approval_future",
@@ -406,7 +463,8 @@
             "content": "hello"
           }
         },
-        "entity_id": "agent-emp-001"
+        "entity_id": "agent-emp-001",
+        "acting_as": "agent-007"
       },
       "signed_approval": {
         "contract": "tiresias.enterprise.approval/v1",
@@ -419,9 +477,11 @@
           }
         },
         "entity_id": "agent-emp-001",
+        "acting_as": "agent-007",
         "ts": 1700000000,
-        "signature": "488f76f3aea59310298e9645d6a4e96285e9410129de7db1693dfd7390b96f6d"
-      }
+        "signature": "988473786be309d04d920e9f38999432810cc82233246f07fb05d90b7c3ada34"
+      },
+      "signed_message": "{\"acting_as\":\"agent-007\",\"approval_id\":\"apr_0123456789abcdef\",\"decision\":\"approve\",\"entity_id\":\"agent-emp-001\",\"kind\":\"nhe-relay/approval\",\"tool\":{\"arguments\":{\"content\":\"hello\"},\"name\":\"soul.memory_write\"},\"ts\":1700000000,\"v\":1}"
     }
   ]
 }
