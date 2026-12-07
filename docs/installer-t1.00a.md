@@ -15,12 +15,13 @@ form: the relay has no dependencies, so there is nothing to vendor. The artefact
 | `package.json` | `"type": "module"`, which makes the modules load; the version |
 | `LICENSE`, `NOTICE`, `Dockerfile` | licence, and the Dockerfile for a consumer that builds an image itself |
 | `images/<name>.tar` | each `--image-tar` given to the build (a `docker save` output); none by default |
-| `manifest.json` | schema, name, version, source commit, entry, key id, and path + bytes + sha256 of EVERY file above |
+| `manifest.json` | schema, name, version, source commit, entry, key id, and path + bytes + sha256 of EVERY file above; the version drives anti-rollback |
 | `manifest.sig` | detached Ed25519 signature (base64) over the exact bytes of `manifest.json` |
 
 Installing is copying the directory and running `node host/server.js` (Node 20 or later) with
 `NHE_RELAY_PORT`, `RELAY_HMAC_KEY` and `RELAY_ENABLED` set. Nothing is fetched: the build
-refuses any module that imports something other than a relative path or a `node:` builtin.
+refuses any module that imports or requires something other than a relative path or a `node:`
+builtin (including `require()`, `createRequire()` and same-line imports).
 
 ## Build
 
@@ -44,10 +45,19 @@ reports `BUILT`.
 
 ```bash
 node tools/verify-installer.mjs <artefact-dir> --pubkey <trusted-public.pem>
+                        [--installed-version <ver>] [--revoked-keys <file>]
 ```
 
 Exit 0: every check holds. Exit 1: refused, one `REFUSED <path>: <reason>` line per problem.
 Exit 2: usage (no directory, no trusted key, a key that is not Ed25519).
+
+`--installed-version <ver>`: anti-rollback. When the caller passes the version recorded as
+installed, a bundle whose version is lower is refused. No version (or null) means first install:
+allowed, and the caller records the version for next time.
+
+`--revoked-keys <file>`: key revocation. The file is a list of 64-char lowercase hex key ids,
+one per line, `#` for comments. A bundle signed by a key whose id is listed is refused. A file
+that cannot be read or contains a malformed line is itself a refusal (cannot tell is never a pass).
 
 The trusted key always comes from the caller. The verifier never uses a key the artefact
 carries: a bundle that ships the key it was signed with proves nothing (the T1.02 audit finding
@@ -65,6 +75,16 @@ Refused, each naming the file:
 | a manifest path that is absolute, has `..`, or is otherwise not plain | `<path>: unsafe or malformed path in manifest` |
 | a link (symlink or Windows junction) anywhere in the artefact | `<path>: is a link, not a file` |
 | a signed manifest whose `key_id` is not the trusted key's | `manifest.json: key_id does not name the trusted key` |
+| a trusted key that is not Ed25519 (RSA, etc.) | `(trusted key): no trusted ed25519 key given` |
+| the manifest is not a JSON object (an array, a string) | `manifest.json: not a JSON object` |
+| `manifest.sig` is not a base64 ed25519 signature | `manifest.sig: not a base64 ed25519 signature` |
+| a file listed twice in the manifest | `<path>: listed twice in manifest` |
+| the manifest names its own `manifest.json` or `manifest.sig` | `<path>: manifest names its own control file` |
+| a manifest path with a Windows reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) | `<path>: unsafe or malformed path in manifest` |
+| a manifest path with a trailing dot (Windows strips it) | `<path>: unsafe or malformed path in manifest` |
+| a bundle whose version is lower than the installed one | `manifest.json: version ... is lower than installed ...` |
+| a bundle signed by a key listed in the revoked-keys file | `manifest.json: key is revoked` |
+| a revoked-keys file that is unreadable or malformed | `(revocation list): revocation list is malformed or unreadable` |
 
 ## How T1.02 consumes it
 
@@ -95,8 +115,8 @@ openssl pkey -in release.key.pem -pubout -out release.pub.pem
 
 ## Tests and planted faults
 
-`test/installer.test.js` (19 tests, run by `node --test`). Each guard below was removed in turn
-(tools/guard-mutations.mjs, entries `installer I1` to `I17`) and the named tests went red, then
+`test/installer.test.js` (39 tests, run by `node --test`). Each guard below was removed in turn
+(tools/guard-mutations.mjs, entries `installer I1` to `I28`) and the named tests went red, then
 green again with the guard restored:
 
 | Fault | Red test(s) |
@@ -118,10 +138,27 @@ green again with the guard restored:
 | I15 build overwrites an existing output | refuses to overwrite an existing output |
 | I16 package.json not shipped | verifies: exit 0, every file listed |
 | I17 image tars left out of the build | verifies: exit 0 ...; one byte changed in an image tar |
+| I18 manifest not-a-JSON-object guard removed | manifest is not a JSON object (an array) |
+| I19 signature-format guard removed | manifest.sig is not a base64 ed25519 signature (plain text) |
+| I20 duplicate-path guard removed | a file listed twice in the manifest |
+| I21 self-named control file guard removed | manifest names its own control file (manifest.json) |
+| I22 Windows reserved names and trailing dots accepted | a manifest path with a Windows reserved name (CON.js); a manifest path with a trailing dot |
+| I23 require() not scanned | a module that uses require() for a package: refuses |
+| I24 createRequire inline not scanned | a module that uses createRequire() inline for a package: refuses |
+| I25 createRequire variable not scanned | a module that assigns createRequire to a variable and calls it for a package: refuses |
+| I26 malformed revocation list not refused | a malformed revocation list is refused; an unreadable revocation list (null) is refused |
+| I27 revoked key not refused | a bundle signed by a revoked key is refused |
+| I28 anti-rollback check removed | a bundle whose version is lower than the installed one is refused |
 
 The junction test found a real gap during the work: on Windows, `lstat` and `readlink` do not
 report a directory junction as a link, so the first verifier walked into it. The walk now counts
 an entry as a link if the directory entry type, `lstat`, or its real path says so.
+
+The import scan now catches `require()`, `createRequire()` (inline and via a variable), and
+same-line imports (after a semicolon), not just line-start `import`/`export`. Each form has its
+own refusal test. Windows reserved names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, any case, with or
+without extension) and trailing dots are now refused in manifest paths, because Windows strips
+trailing dots and maps reserved names to devices.
 
 The last test starts `node host/server.js` from a verified artefact in a temporary directory
 outside the repository and reads `GET /health` on the configured port.
@@ -156,8 +193,8 @@ GET /health 200 {"ok":true,"service":"nhe-relay","version":"0.1.0","enabled":fal
 ## How to re-check
 
 ```bash
-node --test test/installer.test.js        # 19 pass
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I17 included
+node --test test/installer.test.js        # 39 pass
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I28 included
 git worktree add ../relay-342290f 342290f # then build there with your own throwaway key:
 node tools/build-installer.mjs --key <your.key.pem> --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem>

@@ -97,6 +97,17 @@ const MUTANTS = [
   { name: "installer I15: build overwrites an existing output", file: "tools/build-installer.mjs", from: "if (existsSync(out)) throw new Error(`output already exists: ${out}`);", to: "" },
   { name: "installer I16: package.json not shipped", file: "tools/build-installer.mjs", from: "export const EXTRA_FILES = [\"package.json\", \"LICENSE\", \"NOTICE\", \"Dockerfile\"];", to: "export const EXTRA_FILES = [\"LICENSE\", \"NOTICE\", \"Dockerfile\"];" },
   { name: "installer I17: image tars left out of the build", file: "tools/build-installer.mjs", from: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f })), ...images];", to: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f }))];" },
+  { name: "installer I18: manifest not-a-JSON-object guard removed", file: "tools/verify-installer.mjs", from: 'if (m === null || typeof m !== "object" || Array.isArray(m)) return [{ path: MANIFEST, reason: "not a JSON object" }];', to: "" },
+  { name: "installer I19: signature-format guard removed", file: "tools/verify-installer.mjs", from: 'if (!sig) return { ok: false, problems: [{ path: SIGNATURE, reason: "not a base64 ed25519 signature" }] };', to: "" },
+  { name: "installer I20: duplicate-path guard removed", file: "tools/verify-installer.mjs", from: 'if (seen.has(fold)) p.push({ path: f.path, reason: "listed twice in manifest" });', to: "" },
+  { name: "installer I21: self-named control file guard removed", file: "tools/verify-installer.mjs", from: 'if (f.path === MANIFEST || f.path === SIGNATURE) p.push({ path: f.path, reason: "manifest names its own control file" });', to: "" },
+  { name: "installer I22: Windows reserved names and trailing dots accepted", file: "tools/verify-installer.mjs", from: 'if (s.endsWith(".")) return false;\n        if (RESERVED.test(s)) return false;', to: "" },
+  { name: "installer I23: require() not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(REQUIRE)) specs.push(m[1]);", to: "" },
+  { name: "installer I24: createRequire inline not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_INLINE)) specs.push(m[1]);", to: "" },
+  { name: "installer I25: createRequire variable not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_ASSIGN)) {", to: "for (const m of []) {" },
+  { name: "installer I26: malformed revocation list not refused", file: "tools/verify-installer.mjs", from: 'if (revoked === null) return { ok: false, problems: [{ path: "(revocation list)", reason: "revocation list is malformed or unreadable" }] };', to: "" },
+  { name: "installer I27: revoked key not refused", file: "tools/verify-installer.mjs", from: 'if (revoked.has(manifest.key_id)) return { ok: false, problems: [{ path: MANIFEST, reason: "key is revoked" }] };', to: "" },
+  { name: "installer I28: anti-rollback check removed", file: "tools/verify-installer.mjs", from: 'if (cmp < 0) return { ok: false, problems: [{ path: MANIFEST, reason: `version ${manifest.version} is lower than installed ${opts.installedVersion}` }] };', to: "" },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted

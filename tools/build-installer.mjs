@@ -15,7 +15,8 @@
 //
 // The relay has no dependencies, so there is nothing to vendor: installing is copying the
 // directory and running `node host/server.js` (Node 20+). The build refuses a module that
-// imports anything but a relative path or a node: builtin, because that would need the network.
+// imports or requires anything but a relative path or a node: builtin (including require(),
+// createRequire() and same-line imports), because that would need the network.
 //
 // Fail closed: no key, or a key that is not Ed25519, means no artefact. The files are copied
 // first and hashed after the copy; the manifest is signed last; the finished artefact is then
@@ -33,8 +34,31 @@ export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const ENTRY = "host/server.js";
 export const EXTRA_FILES = ["package.json", "LICENSE", "NOTICE", "Dockerfile"];
 
-const STATIC_IMPORT = /(?:^|\n)\s*(?:import|export)\s(?:[^;"']*?\sfrom\s+)?["']([^"']+)["']/g;
+const STATIC_IMPORT = /(?:^|[\n;])\s*(?:import|export)\s(?:[^;"']*?\sfrom\s+)?["']([^"']+)["']/g;
 const DYNAMIC_IMPORT = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
+const REQUIRE = /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
+const CREATE_REQUIRE_INLINE = /\bcreateRequire\s*\([^)]*\)\s*\(\s*["']([^"']+)["']\s*\)/g;
+const CREATE_REQUIRE_ASSIGN = /\b(?:const|let|var)\s+(\w+)\s*=\s*createRequire\s*\(/g;
+
+/** Extract every module specifier from source text: static and dynamic imports, require() calls,
+ *  and createRequire() results (inline or via a variable). Conservative: a false positive (flagging
+ *  something that is not really a load) is safe; a false negative (missing one) is not.
+ *  @returns {string[]} module specifiers found in the text */
+function extractSpecifiers(text) {
+    const specs = [];
+    for (const m of text.matchAll(STATIC_IMPORT)) specs.push(m[1]);
+    for (const m of text.matchAll(DYNAMIC_IMPORT)) specs.push(m[1]);
+    for (const m of text.matchAll(REQUIRE)) specs.push(m[1]);
+    for (const m of text.matchAll(CREATE_REQUIRE_INLINE)) specs.push(m[1]);
+    // createRequire assigned to a variable: const V = createRequire(...); then V("...") is a load.
+    for (const m of text.matchAll(CREATE_REQUIRE_ASSIGN)) {
+        const varName = m[1];
+        const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const callRe = new RegExp(`\\b${esc}\\s*\\(\\s*["']([^"']+)["']\\s*\\)`, "g");
+        for (const c of text.matchAll(callRe)) specs.push(c[1]);
+    }
+    return specs;
+}
 
 /**
  * Every module reachable from entry, following relative imports. Throws when a module imports a
@@ -47,7 +71,7 @@ export function collectModules(entry = ENTRY, root = ROOT) {
         if (seen.has(rel)) return;
         seen.add(rel);
         const text = readFileSync(join(root, rel), "utf8");
-        const specs = [...text.matchAll(STATIC_IMPORT), ...text.matchAll(DYNAMIC_IMPORT)].map((m) => m[1]);
+        const specs = extractSpecifiers(text);
         for (const spec of specs) {
             if (spec.startsWith("node:")) continue;
             if (!spec.startsWith("./") && !spec.startsWith("../")) {

@@ -5,6 +5,7 @@
 // trusted Ed25519 public key. Fails closed: any doubt is a refusal, never a warning.
 //
 // Usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem>
+//        [--installed-version <ver>] [--revoked-keys <file>]
 //   exit 0  every check holds
 //   exit 1  refused; one line per problem, each naming the file
 //   exit 2  usage error (no directory, no trusted key, a key that is not Ed25519)
@@ -15,7 +16,10 @@
 // Checks, in order: manifest.json and manifest.sig exist; the signature over the exact bytes of
 // manifest.json verifies with the trusted key; the manifest is well formed and every path in it
 // is a plain relative path; every file the manifest names exists with the listed size and
-// sha256; no file, link or other entry exists that the manifest does not name.
+// sha256; no file, link or other entry exists that the manifest does not name. Optional checks
+// when the caller supplies them: anti-rollback (a bundle whose version is lower than the version
+// recorded as installed is refused) and key revocation (a bundle signed by a key whose id is in a
+// revoked-keys list is refused; an unreadable or malformed list is itself a refusal).
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from "node:fs";
@@ -27,13 +31,21 @@ export const SIGNATURE = "manifest.sig";
 export const SCHEMA = "nhe-relay.installer.manifest/v1";
 
 const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 const HEX64 = /^[0-9a-f]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-/** True for a plain relative path: forward slashes, no empty, "." or ".." segment, no drive. */
+/** True for a plain relative path: forward slashes, no empty, "." or ".." segment, no drive, no
+ *  Windows reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, any case, with or without
+ *  extension), and no trailing dot (Windows strips trailing dots, so "file." is "file"). */
 export function isSafePath(p) {
     if (typeof p !== "string" || p.length === 0 || p.length > 512) return false;
-    return p.split("/").every((s) => SEGMENT.test(s) && s !== "." && s !== "..");
+    return p.split("/").every((s) => {
+        if (!SEGMENT.test(s) || s === "." || s === "..") return false;
+        if (s.endsWith(".")) return false;
+        if (RESERVED.test(s)) return false;
+        return true;
+    });
 }
 
 /** Lowercase hex sha256 of the SPKI DER encoding of a public key: the key id. */
@@ -57,6 +69,35 @@ export function sha256File(path) {
             .on("data", (c) => h.update(c))
             .on("end", () => res(h.digest("hex")));
     });
+}
+
+/** Compare two dot-separated numeric version strings. Returns -1, 0, or 1. Throws on non-numeric. */
+export function compareVersions(a, b) {
+    const pa = String(a).split(".");
+    const pb = String(b).split(".");
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+        const da = Number(pa[i] ?? 0);
+        const db = Number(pb[i] ?? 0);
+        if (!Number.isFinite(da) || !Number.isFinite(db)) throw new Error(`invalid version: ${a} or ${b}`);
+        if (da < db) return -1;
+        if (da > db) return 1;
+    }
+    return 0;
+}
+
+/** Parse a revocation list: one 64-char lowercase hex key id per line, "#" for comments, blank
+ *  lines ignored. Returns a Set of key ids, or null when the text is malformed or not a string. */
+export function parseRevocationList(text) {
+    if (typeof text !== "string") return null;
+    const ids = new Set();
+    for (const line of text.split("\n")) {
+        const trimmed = line.split("#")[0].trim();
+        if (trimmed === "") continue;
+        if (!HEX64.test(trimmed)) return null;
+        ids.add(trimmed);
+    }
+    return ids;
 }
 
 /**
@@ -131,9 +172,13 @@ function manifestProblems(m) {
  * Verify an artefact directory against a trusted public key.
  * @param {string} dir
  * @param {import("node:crypto").KeyObject} trustedKey
+ * @param {{ installedVersion?: string|null, revocationList?: string|null }} [opts]
+ *   installedVersion: when set, a bundle whose version is lower is refused (anti-rollback).
+ *   revocationList: when set (a string), parsed as a list of revoked key ids; a key whose id is
+ *     listed is refused. null or a malformed string is a refusal (cannot tell is never a pass).
  * @returns {Promise<{ ok: boolean, problems: { path: string, reason: string }[], manifest?: any }>}
  */
-export async function verifyInstaller(dir, trustedKey) {
+export async function verifyInstaller(dir, trustedKey, opts = {}) {
     if (!trustedKey || trustedKey.asymmetricKeyType !== "ed25519") {
         return { ok: false, problems: [{ path: "(trusted key)", reason: "no trusted ed25519 key given" }] };
     }
@@ -166,7 +211,27 @@ export async function verifyInstaller(dir, trustedKey) {
         return { ok: false, problems: [{ path: MANIFEST, reason: "key_id does not name the trusted key" }] };
     }
 
-    // 3. What is on disk against what the manifest lists.
+    // 3. Key revocation: a key whose id is in the revoked-keys list is refused. An unreadable or
+    //    malformed list is itself a refusal (cannot tell is never a pass).
+    if (opts.revocationList !== undefined) {
+        const revoked = parseRevocationList(opts.revocationList);
+        if (revoked === null) return { ok: false, problems: [{ path: "(revocation list)", reason: "revocation list is malformed or unreadable" }] };
+        if (revoked.has(manifest.key_id)) return { ok: false, problems: [{ path: MANIFEST, reason: "key is revoked" }] };
+    }
+
+    // 4. Anti-rollback: a bundle whose version is lower than the installed one is refused. No
+    //    installed version (null or undefined) means first install: allowed.
+    if (opts.installedVersion !== undefined && opts.installedVersion !== null) {
+        let cmp;
+        try {
+            cmp = compareVersions(manifest.version, opts.installedVersion);
+        } catch {
+            return { ok: false, problems: [{ path: MANIFEST, reason: "installed version is not a valid version string" }] };
+        }
+        if (cmp < 0) return { ok: false, problems: [{ path: MANIFEST, reason: `version ${manifest.version} is lower than installed ${opts.installedVersion}` }] };
+    }
+
+    // 5. What is on disk against what the manifest lists.
     const problems = [];
     const listed = new Map(manifest.files.map((f) => [f.path, f]));
     const present = new Map();
@@ -199,9 +264,13 @@ export async function main(argv, log = console.log) {
     const args = [...argv];
     let dir = null;
     let pub = null;
+    let installedVersion = undefined;
+    let revokedKeysPath = null;
     while (args.length) {
         const a = args.shift();
         if (a === "--pubkey") pub = args.shift() ?? null;
+        else if (a === "--installed-version") installedVersion = args.shift() ?? undefined;
+        else if (a === "--revoked-keys") revokedKeysPath = args.shift() ?? null;
         else if (dir === null && !a.startsWith("--")) dir = a;
         else {
             log(`usage: unknown argument ${a}`);
@@ -209,7 +278,7 @@ export async function main(argv, log = console.log) {
         }
     }
     if (!dir || !pub) {
-        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem>");
+        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem> [--installed-version <ver>] [--revoked-keys <file>]");
         return 2;
     }
     let key;
@@ -223,7 +292,16 @@ export async function main(argv, log = console.log) {
         log(`REFUSED ${dir}: not a directory`);
         return 1;
     }
-    const r = await verifyInstaller(resolve(dir), key);
+    const opts = {};
+    if (installedVersion !== undefined) opts.installedVersion = installedVersion;
+    if (revokedKeysPath !== null) {
+        try {
+            opts.revocationList = readFileSync(revokedKeysPath, "utf8");
+        } catch {
+            opts.revocationList = null;
+        }
+    }
+    const r = await verifyInstaller(resolve(dir), key, opts);
     if (!r.ok) {
         for (const p of r.problems) log(`REFUSED ${p.path}: ${p.reason}`);
         return 1;

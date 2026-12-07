@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
 import { buildInstaller, collectModules } from "../tools/build-installer.mjs";
-import { verifyInstaller, loadPublicKey, keyId } from "../tools/verify-installer.mjs";
+import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
@@ -184,6 +184,83 @@ describe("verify-installer: refusals, each naming the file", () => {
         const r = await verifyInstaller(dir, null);
         assert.equal(r.ok, false);
     });
+
+    it("manifest is not a JSON object (an array), even when signed by the trusted key", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const bytes = Buffer.from("[]\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.reason === "not a JSON object"), JSON.stringify(r.problems));
+    });
+
+    it("manifest.sig is not a base64 ed25519 signature (plain text)", async () => {
+        const dir = await fresh();
+        writeFileSync(join(dir, "manifest.sig"), "this is not a valid signature\n");
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.reason === "not a base64 ed25519 signature"), JSON.stringify(r.problems));
+    });
+
+    it("a file listed twice in the manifest, even when signed", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.files.push({ ...m.files[0] });
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.reason === "listed twice in manifest"), JSON.stringify(r.problems));
+    });
+
+    it("manifest names its own control file (manifest.json), even when signed", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.files.push({ path: "manifest.json", bytes: 0, sha256: "0".repeat(64) });
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.reason === "manifest names its own control file"), JSON.stringify(r.problems));
+    });
+
+    it("a trusted key that is not Ed25519 (RSA): refused, never a silent fallback", async () => {
+        const dir = await fresh();
+        const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey;
+        const r = await verifyInstaller(dir, rsa);
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => /no trusted ed25519 key/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("a manifest path with a Windows reserved name (CON.js), even when signed", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.files.push({ path: "CON.js", bytes: 0, sha256: "0".repeat(64) });
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await refusedNaming(dir, "CON.js");
+        assert.ok(r.problems.some((p) => /unsafe/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("a manifest path with a trailing dot, even when signed", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.files.push({ path: "file.", bytes: 0, sha256: "0".repeat(64) });
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await refusedNaming(dir, "file.");
+        assert.ok(r.problems.some((p) => /unsafe/.test(p.reason)), JSON.stringify(r.problems));
+    });
 });
 
 describe("build-installer: fails closed", () => {
@@ -215,6 +292,38 @@ describe("build-installer: fails closed", () => {
         assert.deepEqual(collectModules("host/server.js", root), ["host/a.js", "host/server.js"]);
     });
 
+    it("a module that uses require() for a package: refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        writeFileSync(join(root, "host", "a.js"), 'const fs = require("left-pad");\nexport const a = 1;\n');
+        assert.throws(() => collectModules("host/server.js", root), /left-pad/);
+    });
+
+    it("a module that uses createRequire() inline for a package: refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        writeFileSync(join(root, "host", "a.js"), 'import { createRequire } from "node:module";\nconst x = createRequire(import.meta.url)("left-pad");\nexport const a = 1;\n');
+        assert.throws(() => collectModules("host/server.js", root), /left-pad/);
+    });
+
+    it("a module that assigns createRequire to a variable and calls it for a package: refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        writeFileSync(join(root, "host", "a.js"), 'import { createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nconst x = rq("left-pad");\nexport const a = 1;\n');
+        assert.throws(() => collectModules("host/server.js", root), /left-pad/);
+    });
+
+    it("a same-line import of a package (after a semicolon): refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        writeFileSync(join(root, "host", "a.js"), 'const b = 1; import left from "left-pad";\nexport const a = 1;\n');
+        assert.throws(() => collectModules("host/server.js", root), /left-pad/);
+    });
+
     it("a failure after the output was created removes it: no half-written artefact", async () => {
         const root = mkdtempSync(join(work, "src-"));
         mkdirSync(join(root, "host"));
@@ -230,6 +339,78 @@ describe("build-installer: fails closed", () => {
         const dir = await fresh();
         await assert.rejects(buildInstaller({ keyPem: K.priv, out: dir }), /already exists/);
         assert.equal(cli(dir).status, 0);
+    });
+});
+
+describe("verify-installer: anti-rollback and key revocation", () => {
+    it("a bundle whose version is lower than the installed one is refused", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: "0.2.0" });
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => /lower than installed/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("first install (no installed version) is allowed", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: null });
+        assert.equal(r.ok, true, JSON.stringify(r.problems));
+        const r2 = await verifyInstaller(dir, loadPublicKey(K.pub), {});
+        assert.equal(r2.ok, true, JSON.stringify(r2.problems));
+    });
+
+    it("same version as installed is allowed", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: "0.1.0" });
+        assert.equal(r.ok, true, JSON.stringify(r.problems));
+    });
+
+    it("a bundle signed by a revoked key is refused", async () => {
+        const dir = await fresh();
+        const kid = keyId(loadPublicKey(K.pub));
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: kid });
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.reason === "key is revoked"), JSON.stringify(r.problems));
+    });
+
+    it("a revocation list that does not list the key is allowed", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: "a".repeat(64) });
+        assert.equal(r.ok, true, JSON.stringify(r.problems));
+    });
+
+    it("a malformed revocation list is refused (cannot tell is never a pass)", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: "not-a-valid-key-id" });
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => /malformed or unreadable/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("an unreadable revocation list (null) is refused", async () => {
+        const dir = await fresh();
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: null });
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => /malformed or unreadable/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("compareVersions: ordering", () => {
+        assert.equal(compareVersions("0.1.0", "0.2.0"), -1);
+        assert.equal(compareVersions("0.1.0", "0.1.0"), 0);
+        assert.equal(compareVersions("0.2.0", "0.1.0"), 1);
+        assert.equal(compareVersions("1.0.0", "0.9.9"), 1);
+        assert.equal(compareVersions("0.1", "0.1.0"), 0);
+        assert.throws(() => compareVersions("a.b.c", "0.1.0"), /invalid version/);
+    });
+
+    it("parseRevocationList: valid, empty and malformed", () => {
+        assert.equal(parseRevocationList("not-a-string"), null);
+        assert.equal(parseRevocationList("bad"), null);
+        const a = parseRevocationList("a".repeat(64));
+        assert.ok(a instanceof Set);
+        assert.equal(a.size, 1);
+        const b = parseRevocationList("# comment\n" + "b".repeat(64) + "\n\n");
+        assert.equal(b.size, 1);
+        const c = parseRevocationList("");
+        assert.equal(c.size, 0);
     });
 });
 
