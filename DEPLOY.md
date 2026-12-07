@@ -79,3 +79,10 @@ Any of these refuses every call within seconds of the new version reaching Cloud
 - `node tools/deploy.mjs` (a plain deploy sets `RELAY_ENABLED` back to `"no"`);
 - lowering the spend ceiling: `SPEND_DAILY_USD` may only narrow `spend.daily_usd_ceiling`;
 - deleting the `RELAY_HMAC_KEY` secret (a missing key is a refusal).
+
+## Self-hosted (on-prem): the offline signed installer
+
+For a customer who runs the relay on their own host instead of Cloudflare, `tools/build-installer.mjs`
+builds a signed, versioned artefact of `host/server.js` and everything it imports, and
+`tools/verify-installer.mjs` checks it against a trusted Ed25519 public key before anything
+starts. Installing needs no network. See [docs/installer-t1.00a.md](docs/installer-t1.00a.md).
