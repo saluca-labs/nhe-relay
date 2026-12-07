@@ -741,3 +741,48 @@ describe("T1.16 golden contract cases executed on both sides (rework gap 3)", ()
     }
   });
 });
+
+describe("T1.16 security review: only a tzr_ relay credential ever leaves the relay for the approval channel", () => {
+  // Values that are NOT relay credentials, built at run time (none is a real secret): an
+  // admin-key-like value, a near-miss tzr_ value, a tzr_ value with uppercase hex, and padding.
+  const hex16 = Array.from({ length: 16 }, (_, i) => i.toString(16)).join("");
+  const notRelay = [
+    ["adm", "in"].join("") + "-" + ["k", "ey"].join("") + "-" + hex16,
+    "tzr_" + "0".repeat(15) + "_" + "0".repeat(64),
+    "tzr_" + "A".repeat(16) + "_" + "0".repeat(64),
+    " " + TEST_RELAY_CREDENTIAL,
+    TEST_RELAY_CREDENTIAL + "\n"
+  ];
+
+  it("createProposal refuses a non-relay credential before any network call", async () => {
+    for (const bad of notRelay) {
+      const seen = [];
+      const fetcher = async (url, init) => { seen.push({ url, init }); return Response.json({}, { status: 200 }); };
+      const out = await createProposal({ fetcher, env: { TIRESIAS_RELAY_CREDENTIAL: bad } }, cfg(), { employeeId: "agent-007", entityId: "acme-ent" }, "soul.memory_write", HELLO);
+      expect(out).toEqual({ ok: false, reason: "approval_relay_credential_malformed" });
+      expect(seen.length).toBe(0);
+    }
+  });
+
+  it("a supervised call whose approval secret holds a non-relay value is refused, not run, and the value is never sent", async () => {
+    const harness = cfg({ approval: { url: AURL, secret: "APPROVAL_RELAY_CREDENTIAL", signing_key: "APPROVAL_SIGNING_KEY", agent: "acme", timeout_ms: 1000 } });
+    const bad = notRelay[0];
+    const w = world(supervisedDecision);
+    const r = await mcpCall(w, "soul.memory_write", HELLO, harness, envObj({ APPROVAL_RELAY_CREDENTIAL: bad }));
+    expect(r.body.result.isError).toBe(true);
+    expect(r.body.result.content[0].text).toContain("approval_relay_credential_malformed");
+    expect(r.body.result._meta.approval_id).toBeUndefined();
+    expect(w.calls.find(c => c.url === AURL)).toBeUndefined();
+    expect(w.calls.some(c => String(c.init?.headers?.authorization ?? "").includes(bad))).toBe(false);
+    expect(w.backendCalls().length).toBe(0);
+  });
+
+  it("a well-formed relay credential is still sent as the bearer", async () => {
+    const seen = [];
+    const fetcher = async (url, init) => { seen.push(init); return Response.json({ contract: CONTRACT, approval_id: APR_ID, status: "pending" }, { status: 200 }); };
+    const out = await createProposal({ fetcher, env: { TIRESIAS_RELAY_CREDENTIAL: TEST_RELAY_CREDENTIAL } }, cfg(), { employeeId: "agent-007", entityId: "acme-ent" }, "soul.memory_write", HELLO);
+    expect(out.ok).toBe(true);
+    expect(seen.length).toBe(1);
+    expect(seen[0].headers.authorization).toBe("Bearer " + TEST_RELAY_CREDENTIAL);
+  });
+});

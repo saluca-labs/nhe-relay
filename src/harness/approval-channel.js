@@ -29,6 +29,7 @@
 // proposal with a new approval id.
 
 import { canonical, fromHex, toHex } from "../chain.js";
+import { RELAY_CREDENTIAL_RE } from "./tiresias-decision.js";
 
 const enc = new TextEncoder();
 
@@ -84,6 +85,11 @@ export async function createProposal(deps, harness, identity, toolName, args) {
   const credential = deps.env?.[cfg.secret];
   if (typeof credential !== "string" || credential.length === 0)
     return { ok: false, reason: "approval_credential_missing" };
+  // Never send anything but a relay credential (same guard as the decision endpoint): a platform
+  // admin key or any other secret placed in the configured env var is refused before any network
+  // call, so it can never leave the relay as a bearer token.
+  if (!RELAY_CREDENTIAL_RE.test(credential))
+    return { ok: false, reason: "approval_relay_credential_malformed" };
   let resp;
   try {
     resp = await deps.fetcher(cfg.url, {
