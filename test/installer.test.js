@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Saluca Labs
+
+// T1.00a: the offline signed installer artefact of the self-hosted relay. Every refusal case of
+// tools/verify-installer.mjs, the fail-closed build, and a relay started from a built artefact
+// outside the repository. Keys are generated per run; no release key is read.
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign as edSign } from "node:crypto";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer as netServer } from "node:net";
+import { buildInstaller, collectModules } from "../tools/build-installer.mjs";
+import { verifyInstaller, loadPublicKey, keyId } from "../tools/verify-installer.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
+const BUILD = join(ROOT, "tools", "build-installer.mjs");
+
+function keys() {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    return {
+        priv: privateKey.export({ type: "pkcs8", format: "pem" }),
+        pub: publicKey.export({ type: "spki", format: "pem" }),
+        privateKey,
+        publicKey,
+    };
+}
+
+const K = keys();
+const work = mkdtempSync(join(tmpdir(), "nhe-installer-test-"));
+const pubPath = join(work, "trusted.pub.pem");
+writeFileSync(pubPath, K.pub);
+process.on("exit", () => rmSync(work, { recursive: true, force: true }));
+
+let n = 0;
+/** A fresh artefact with one fake image tar, signed with K. */
+async function fresh(opts = {}) {
+    const dir = join(work, `a${n++}`);
+    const tar = join(work, `nhe-relay-image-${n}.tar`);
+    writeFileSync(tar, Buffer.from("not a real image, but hashed and signed like one\n".repeat(64)));
+    await buildInstaller({ keyPem: opts.keyPem ?? K.priv, out: dir, imageTars: [tar], ...opts.extra });
+    return dir;
+}
+
+function cli(dir, pub = pubPath) {
+    const args = [VERIFY, dir];
+    if (pub) args.push("--pubkey", pub);
+    const r = spawnSync(process.execPath, args, { encoding: "utf8" });
+    return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+}
+
+function flipByte(path, at = 10) {
+    const b = readFileSync(path);
+    b[at] = b[at] ^ 0x01;
+    writeFileSync(path, b);
+}
+
+async function refusedNaming(dir, path) {
+    const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+    assert.equal(r.ok, false, `expected a refusal naming ${path}`);
+    assert.ok(r.problems.some((p) => p.path === path), `problems ${JSON.stringify(r.problems)} do not name ${path}`);
+    const c = cli(dir);
+    assert.notEqual(c.status, 0, c.out);
+    assert.match(c.out, new RegExp(`REFUSED ${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:`));
+    return r;
+}
+
+describe("verify-installer: a built artefact", () => {
+    it("verifies: exit 0, every file listed, image tar included, key id of the trusted key", async () => {
+        const dir = await fresh();
+        const c = cli(dir);
+        assert.equal(c.status, 0, c.out);
+        assert.match(c.out, /^OK nhe-relay /);
+        const m = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+        const paths = m.files.map((f) => f.path);
+        for (const p of ["host/server.js", "src/index.js", "relay.config.js", "package.json", "Dockerfile"]) assert.ok(paths.includes(p), p);
+        assert.ok(paths.some((p) => /^images\/.+\.tar$/.test(p)), "image tar listed");
+        assert.equal(m.key_id, keyId(loadPublicKey(K.pub)));
+        assert.equal(m.version, JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version);
+    });
+});
+
+describe("verify-installer: refusals, each naming the file", () => {
+    it("one byte changed in a shipped source file", async () => {
+        const dir = await fresh();
+        flipByte(join(dir, "src", "relay.js"));
+        await refusedNaming(dir, "src/relay.js");
+    });
+
+    it("one byte changed in an image tar", async () => {
+        const dir = await fresh();
+        const m = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+        const tar = m.files.find((f) => f.path.startsWith("images/")).path;
+        flipByte(join(dir, tar), 100);
+        await refusedNaming(dir, tar);
+    });
+
+    it("a file not in the manifest is present", async () => {
+        const dir = await fresh();
+        writeFileSync(join(dir, "src", "extra.js"), "export const x = 1;\n");
+        await refusedNaming(dir, "src/extra.js");
+    });
+
+    it("a file the manifest names is missing", async () => {
+        const dir = await fresh();
+        unlinkSync(join(dir, "src", "safety.js"));
+        await refusedNaming(dir, "src/safety.js");
+    });
+
+    it("the signature is corrupted", async () => {
+        const dir = await fresh();
+        const s = readFileSync(join(dir, "manifest.sig"), "utf8").trim();
+        const b = Buffer.from(s, "base64");
+        b[0] ^= 0x01;
+        writeFileSync(join(dir, "manifest.sig"), b.toString("base64") + "\n");
+        await refusedNaming(dir, "manifest.sig");
+    });
+
+    it("the manifest is edited to match a tampered file (old signature)", async () => {
+        const dir = await fresh();
+        writeFileSync(join(dir, "src", "relay.js"), "export {};\n");
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        const e = m.files.find((f) => f.path === "src/relay.js");
+        const { createHash } = await import("node:crypto");
+        e.sha256 = createHash("sha256").update("export {};\n").digest("hex");
+        e.bytes = 11;
+        writeFileSync(mPath, JSON.stringify(m, null, 2) + "\n");
+        await refusedNaming(dir, "manifest.sig");
+    });
+
+    it("signed by a key that is not the trusted one", async () => {
+        const other = keys();
+        const dir = await fresh({ keyPem: other.priv });
+        await refusedNaming(dir, "manifest.sig");
+    });
+
+    it("manifest.sig missing", async () => {
+        const dir = await fresh();
+        unlinkSync(join(dir, "manifest.sig"));
+        await refusedNaming(dir, "manifest.sig");
+    });
+
+    it("a manifest path that climbs out of the artefact, even when signed by the trusted key", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.files.push({ path: "../outside.js", bytes: 0, sha256: "0".repeat(64) });
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await refusedNaming(dir, "../outside.js");
+        assert.ok(r.problems.some((p) => p.path === "../outside.js" && /unsafe/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("a manifest signed by the trusted key whose key_id names another key", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.key_id = keyId(keys().publicKey);
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await refusedNaming(dir, "manifest.json");
+        assert.ok(r.problems.some((p) => /key_id/.test(p.reason)), JSON.stringify(r.problems));
+    });
+
+    it("a link inside the artefact (a directory link: a junction on Windows, a symlink elsewhere)", async () => {
+        const dir = await fresh();
+        symlinkSync(join(dir, "src"), join(dir, "linked"), "junction");
+        await refusedNaming(dir, "linked");
+    });
+
+    it("no trusted key: usage error, never a fallback to a key the artefact carries", async () => {
+        const dir = await fresh();
+        writeFileSync(join(dir, "trusted.pub.pem"), K.pub);
+        const c = cli(dir, null);
+        assert.equal(c.status, 2, c.out);
+        const r = await verifyInstaller(dir, null);
+        assert.equal(r.ok, false);
+    });
+});
+
+describe("build-installer: fails closed", () => {
+    it("no key: refuses and writes nothing", async () => {
+        const out = join(work, "nokey");
+        await assert.rejects(buildInstaller({ keyPem: "", out }), /no signing key/);
+        assert.equal(existsSync(out), false);
+        const r = spawnSync(process.execPath, [BUILD, "--out", out], { encoding: "utf8" });
+        assert.notEqual(r.status, 0);
+        assert.equal(existsSync(out), false);
+    });
+
+    it("a key that is not Ed25519: refuses and writes nothing", async () => {
+        const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+        const out = join(work, "rsakey");
+        await assert.rejects(buildInstaller({ keyPem: rsa, out }), /not ed25519/);
+        assert.equal(existsSync(out), false);
+    });
+
+    it("a module that imports a package (would need the network): refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        writeFileSync(join(root, "host", "a.js"), 'import left from "left-pad";\nexport const a = 1;\n');
+        assert.throws(() => collectModules("host/server.js", root), /host\/a\.js imports "left-pad"/);
+        writeFileSync(join(root, "host", "a.js"), 'export const a = await import("left-pad");\n');
+        assert.throws(() => collectModules("host/server.js", root), /left-pad/);
+        writeFileSync(join(root, "host", "a.js"), "export const a = 1;\n");
+        assert.deepEqual(collectModules("host/server.js", root), ["host/a.js", "host/server.js"]);
+    });
+
+    it("a failure after the output was created removes it: no half-written artefact", async () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\n');
+        for (const f of ["package.json", "LICENSE", "NOTICE"]) writeFileSync(join(root, f), f === "package.json" ? '{"name":"x","version":"0"}' : "x\n");
+        mkdirSync(join(root, "Dockerfile"));
+        const out = join(work, "halfway");
+        await assert.rejects(buildInstaller({ keyPem: K.priv, out, root }));
+        assert.equal(existsSync(out), false);
+    });
+
+    it("refuses to overwrite an existing output", async () => {
+        const dir = await fresh();
+        await assert.rejects(buildInstaller({ keyPem: K.priv, out: dir }), /already exists/);
+        assert.equal(cli(dir).status, 0);
+    });
+});
+
+async function freePort() {
+    const s = netServer();
+    await new Promise((r) => s.listen(0, "127.0.0.1", r));
+    const port = s.address().port;
+    await new Promise((r) => s.close(r));
+    return port;
+}
+
+describe("the artefact runs on its own", () => {
+    it("node host/server.js from a verified artefact outside the repository answers /health on the configured port", async () => {
+        const dir = await fresh();
+        assert.equal(cli(dir).status, 0);
+        const port = await freePort();
+        const child = spawn(process.execPath, ["host/server.js"], {
+            cwd: dir,
+            env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", NHE_RELAY_PORT: String(port), HOST: "127.0.0.1", RELAY_ENABLED: "no" },
+            stdio: "ignore",
+        });
+        try {
+            let body = null;
+            for (let i = 0; i < 100 && !body; i++) {
+                try {
+                    const r = await fetch(`http://127.0.0.1:${port}/health`);
+                    if (r.status === 200) body = await r.json();
+                } catch {
+                    await new Promise((r) => setTimeout(r, 100));
+                }
+            }
+            assert.ok(body, "health never answered");
+            assert.equal(body.service, "nhe-relay");
+            assert.equal(body.ok, true);
+        } finally {
+            child.kill();
+        }
+    });
+});

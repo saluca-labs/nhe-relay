@@ -80,6 +80,23 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  { name: "installer I1: file hash not compared", file: "tools/verify-installer.mjs", from: "if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: \"sha256 differs from manifest\" });", to: "" },
+  { name: "installer I2: image tars skipped at verify", file: "tools/verify-installer.mjs", from: "for (const f of manifest.files) {", to: "for (const f of manifest.files.filter((x) => !x.path.startsWith(\"images/\"))) {" },
+  { name: "installer I3: file not in manifest accepted", file: "tools/verify-installer.mjs", from: "if (!listed.has(e.rel)) problems.push({ path: e.rel, reason: \"not in manifest\" });", to: "" },
+  { name: "installer I4: missing file accepted", file: "tools/verify-installer.mjs", from: "problems.push({ path: f.path, reason: \"named in manifest but missing\" });", to: "" },
+  { name: "installer I5: signature not checked", file: "tools/verify-installer.mjs", from: "if (!edVerify(null, mBytes, trustedKey, sig)) {", to: "if (false) {" },
+  { name: "installer I6: missing manifest.sig accepted", file: "tools/verify-installer.mjs", from: "if (!existsSync(p) || !lstatSync(p).isFile()) missing.push({ path: name, reason: \"missing\" });", to: "" },
+  { name: "installer I7: unsafe manifest path accepted", file: "tools/verify-installer.mjs", from: "if (!f || typeof f !== \"object\" || !isSafePath(f.path)) {", to: "if (!f || typeof f !== \"object\") {" },
+  { name: "installer I8: links followed", file: "tools/verify-installer.mjs", from: "if (isLink(d, p, st, real)) out.push({ rel, kind: \"link\" });", to: "if (false) out.push({ rel, kind: \"link\" });" },
+  { name: "installer I9: key_id not checked", file: "tools/verify-installer.mjs", from: "if (manifest.key_id !== keyId(trustedKey)) {", to: "if (false) {" },
+  { name: "installer I10: verify runs with no trusted key", file: "tools/verify-installer.mjs", from: "if (!trustedKey || trustedKey.asymmetricKeyType !== \"ed25519\") {", to: "if (false) {" },
+  { name: "installer I11: build signs without a key check", file: "tools/build-installer.mjs", from: "if (typeof keyPem !== \"string\" || keyPem.length === 0) throw new Error(\"no signing key: refusing to build an unsigned artefact\");", to: "" },
+  { name: "installer I12: build accepts a non-Ed25519 key", file: "tools/build-installer.mjs", from: "if (key.asymmetricKeyType !== \"ed25519\") throw new Error(`signing key is ${key.asymmetricKeyType}, not ed25519`);", to: "" },
+  { name: "installer I13: build accepts a package import", file: "tools/build-installer.mjs", from: "if (!spec.startsWith(\"./\") && !spec.startsWith(\"../\")) {", to: "if (false) {" },
+  { name: "installer I14: failed build leaves its output", file: "tools/build-installer.mjs", from: "rmSync(out, { recursive: true, force: true });", to: "" },
+  { name: "installer I15: build overwrites an existing output", file: "tools/build-installer.mjs", from: "if (existsSync(out)) throw new Error(`output already exists: ${out}`);", to: "" },
+  { name: "installer I16: package.json not shipped", file: "tools/build-installer.mjs", from: "export const EXTRA_FILES = [\"package.json\", \"LICENSE\", \"NOTICE\", \"Dockerfile\"];", to: "export const EXTRA_FILES = [\"LICENSE\", \"NOTICE\", \"Dockerfile\"];" },
+  { name: "installer I17: image tars left out of the build", file: "tools/build-installer.mjs", from: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f })), ...images];", to: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f }))];" },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
