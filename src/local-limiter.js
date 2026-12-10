@@ -10,36 +10,60 @@
 // Run-once approvals (T1.16, ADP-6) need more than an in-process Map: a restart would forget
 // which approval ids were already redeemed, and a second process would keep its own Map, so a
 // signed approval could run again inside its TTL. The approval_once counters are therefore
-// refused (fail closed, "run_once_not_durable") unless the limiter is given a journal file:
+// refused (fail closed, "run_once_not_durable") unless the limiter is given a journal file
+// (the Node host passes NHE_RELAY_APPROVAL_JOURNAL; with it unset, every supervised call is
+// refused, run once is never assumed):
 //   - every approval_once counter is appended to the journal and fsynced BEFORE take() says ok,
-//     and the journal is read back at start, so a restart still knows every redeemed id;
-//   - the journal is held under an exclusive lock file (<journal>.lock, created with O_EXCL and
-//     holding the owner pid). A second limiter on the same journal, in this process or in
-//     another live process, cannot take the lock and refuses every approval_once rule
-//     ("run_once_store_locked"), so two processes can never both redeem the same id. A lock
-//     left by a process that is no longer alive is taken over.
+//     and the journal is read back at start and again before every redemption, so a restart
+//     or a later owner still knows every redeemed id;
+//   - the journal is held under an exclusive lock file (<journal>.lock), created with O_EXCL and
+//     holding an owner token: a random id plus host, pid and process start time. The pid is
+//     never the owner on its own: two relay containers sharing the journal volume both run as
+//     pid 1, so "the lock names my pid" says nothing about who holds it.
+//   - the owner keeps a lease on the lock by touching its mtime every leaseMs / 3. A lock is
+//     stale only when its lease has lapsed (mtime older than leaseMs); a live owner, on any
+//     host or in any container, is never taken over. A limiter that finds the lock held keeps
+//     refusing approval_once rules ("run_once_store_locked") and tries again at its next
+//     redemption, so a restarted container takes the journal back once the old lease lapses.
+//   - the takeover of a stale lock is atomic: the lock is renamed to a private claim name
+//     (only one racer can move a given file), and the claimed file must still hold the stale
+//     token that was judged; if it holds anything else (a racer's fresh lock) it is put back
+//     and the journal is not taken. After O_EXCL the token is read back, and before and after
+//     every redemption the lock must still hold this owner's token, else the redemption is
+//     refused and the call does not run.
 //   - a journal that cannot be read or written is a refusal ("run_once_store_unreadable"),
 //     never a pass.
 // Other counters (rate limits, spend) stay in memory, as before.
 
-import { openSync, closeSync, writeSync, fsyncSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync } from "node:fs";
+import { openSync, closeSync, writeSync, fsyncSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, statSync, utimesSync, linkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { takeAll, windowKey } from "./limiter-core.js";
 
 const DAY = 86_400;
 /** Counter key prefix of the run-once approval rules (approval-channel.js approvalOnceRule). */
 const ONCE_PREFIX = "approval_once:";
+/** Default lease on the journal lock: a lock untouched for this long is stale. */
+export const LOCK_LEASE_MS = 30_000;
+/** When this process started (ms since the epoch), part of the owner token. */
+const PROCESS_START_MS = Math.round(Date.now() - process.uptime() * 1000);
 
 /** Journal paths locked by a limiter in THIS process (a second one on the same path is refused). */
 const heldHere = new Set();
 
-function pidAlive(pid) {
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+/** A fresh owner token: random id, host, pid and process start time (never the pid alone). */
+export function ownerToken() {
+    return JSON.stringify({ id: randomBytes(16).toString("hex"), host: hostname(), pid: process.pid, start: PROCESS_START_MS });
+}
+
+/** The lock file's text and mtime, or null when there is no lock file. Throws on other errors. */
+function readLock(lockPath) {
     try {
-        process.kill(pid, 0);
-        return true;
+        const text = readFileSync(lockPath, "utf8");
+        return { text, mtimeMs: statSync(lockPath).mtimeMs };
     } catch (e) {
-        return e?.code === "EPERM";
+        if (e?.code === "ENOENT") return null;
+        throw e;
     }
 }
 
@@ -49,66 +73,157 @@ function pidAlive(pid) {
  */
 export class LocalLimiter {
     /**
-     * @param {{journalPath?: string}} [opts] - journalPath: file that makes approval_once
-     *   counters durable and single-owner. Without it, approval_once rules are refused.
+     * @param {{journalPath?: string, leaseMs?: number, beforeTakeover?: (lockPath: string) => void}} [opts]
+     *   journalPath: file that makes approval_once counters durable and single-owner. Without
+     *   it, approval_once rules are refused. leaseMs: lock lease (default LOCK_LEASE_MS).
+     *   beforeTakeover: test hook, called after a lock is judged stale and before it is taken
+     *   over (lets a test put a racer in that window).
      */
     constructor(opts = {}) {
         this.counts = new Map();
         this.lastPruned = 0;
         this.queue = Promise.resolve();
         this.journalPath = typeof opts.journalPath === "string" && opts.journalPath ? opts.journalPath : null;
+        this.leaseMs = Number.isSafeInteger(opts.leaseMs) && opts.leaseMs > 0 ? opts.leaseMs : LOCK_LEASE_MS;
+        this.beforeTakeover = typeof opts.beforeTakeover === "function" ? opts.beforeTakeover : null;
+        this.token = ownerToken();
+        this.closed = false;
+        this.timer = null;
         /** Why approval_once rules are refused, or null when the journal is usable. */
         this.onceRefusal = this.journalPath ? null : "run_once_not_durable";
         this.lockPath = null;
         if (this.journalPath) this.openJournal();
     }
 
+    /** Take the journal lock and load the journal. Sets onceRefusal. */
     openJournal() {
+        const refusal = this.acquireLock();
+        if (refusal !== null) {
+            this.onceRefusal = refusal;
+            return;
+        }
+        this.onceRefusal = this.loadJournal() ? null : "run_once_store_unreadable";
+    }
+
+    /** True when the lock file holds this limiter's owner token. */
+    ownsLock() {
+        try {
+            return readFileSync(this.journalPath + ".lock", "utf8") === this.token;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Take the lock with O_EXCL, taking over a stale one atomically. Returns a refusal or null. */
+    acquireLock() {
         const lockPath = this.journalPath + ".lock";
-        if (heldHere.has(lockPath)) {
-            this.onceRefusal = "run_once_store_locked";
-            return;
-        }
-        const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
-        for (let attempt = 0; attempt < 2; attempt++) {
+        if (heldHere.has(lockPath)) return "run_once_store_locked";
+        for (let attempt = 0; attempt < 3; attempt++) {
+            let fd;
             try {
-                const fd = openSync(lockPath, "wx");
-                writeSync(fd, token);
-                fsyncSync(fd);
-                closeSync(fd);
-                this.lockPath = lockPath;
-                heldHere.add(lockPath);
-                break;
+                fd = openSync(lockPath, "wx");
             } catch (e) {
-                if (e?.code !== "EEXIST") {
-                    this.onceRefusal = "run_once_store_unreadable";
-                    return;
-                }
-                let owner = NaN;
+                if (e?.code !== "EEXIST") return "run_once_store_unreadable";
+                let seen;
                 try {
-                    owner = Number(readFileSync(lockPath, "utf8").split(" ")[0]);
+                    seen = readLock(lockPath);
                 } catch {
-                    // unreadable lock: treat as held, fail closed below
+                    return "run_once_store_locked";
                 }
-                // Our own pid but not in heldHere: a lock left by an earlier process that had
-                // the same pid (a container restart). Any other live pid holds it.
-                const stale = owner === process.pid || !pidAlive(owner);
-                if (!stale || attempt > 0) {
-                    this.onceRefusal = "run_once_store_locked";
-                    return;
-                }
-                try {
-                    unlinkSync(lockPath);
-                } catch {
-                    this.onceRefusal = "run_once_store_locked";
-                    return;
-                }
+                if (seen === null) continue; // released meanwhile: try O_EXCL again
+                const age = Date.now() - seen.mtimeMs;
+                if (!(age > this.leaseMs)) return "run_once_store_locked";
+                if (this.beforeTakeover) this.beforeTakeover(lockPath);
+                if (!this.takeOverStale(lockPath, seen.text)) return "run_once_store_locked";
+                continue;
             }
+            try {
+                writeSync(fd, this.token);
+                fsyncSync(fd);
+            } catch {
+                return "run_once_store_unreadable";
+            } finally {
+                closeSync(fd);
+            }
+            // Re-check after O_EXCL: the lock must still hold our token (a racer cannot have
+            // moved it away and put its own in).
+            if (!this.ownsLock()) return "run_once_store_locked";
+            this.lockPath = lockPath;
+            heldHere.add(lockPath);
+            this.timer = setInterval(() => this.heartbeat(), Math.max(1, Math.floor(this.leaseMs / 3)));
+            this.timer.unref?.();
+            return null;
         }
-        if (!this.lockPath) {
-            this.onceRefusal = "run_once_store_locked";
+        return "run_once_store_locked";
+    }
+
+    /**
+     * Remove a stale lock, atomically: rename it to a private claim name, then check the claimed
+     * file is the stale lock that was judged. Returns true when the slot is free to O_EXCL again.
+     */
+    takeOverStale(lockPath, staleText) {
+        const claim = `${lockPath}.claim-${randomBytes(8).toString("hex")}`;
+        try {
+            renameSync(lockPath, claim);
+        } catch (e) {
+            // ENOENT: another racer moved it first; go back to O_EXCL. Anything else: refuse.
+            return e?.code === "ENOENT";
+        }
+        let moved = null;
+        try {
+            moved = readFileSync(claim, "utf8");
+        } catch {
+            // unreadable claim: treat as not the stale lock
+        }
+        if (moved === staleText) {
+            try {
+                unlinkSync(claim);
+            } catch {
+                // a leftover claim file holds no lock
+            }
+            return true;
+        }
+        // We moved a lock that is not the one judged stale (a racer's fresh lock). Put it back
+        // (link fails if a lock already stands there again) and do not take the journal.
+        try {
+            linkSync(claim, lockPath);
+        } catch {
+            // the slot is taken again; its owner keeps it, the moved owner loses at its next check
+        }
+        try {
+            unlinkSync(claim);
+        } catch {
+            // nothing to clean
+        }
+        return false;
+    }
+
+    /** Renew the lease (touch the lock) while this limiter still owns it; else give it up. */
+    heartbeat() {
+        if (!this.lockPath) return;
+        if (!this.ownsLock()) {
+            this.dropLock();
             return;
         }
+        try {
+            const now = new Date();
+            utimesSync(this.lockPath, now, now);
+        } catch {
+            this.dropLock();
+        }
+    }
+
+    /** Forget the lock without touching the file (it is not ours any more). */
+    dropLock() {
+        if (this.timer) clearInterval(this.timer);
+        this.timer = null;
+        if (this.lockPath) heldHere.delete(this.lockPath);
+        this.lockPath = null;
+        this.onceRefusal = "run_once_store_locked";
+    }
+
+    /** Read the journal into the counters (max per key). Returns false when it is unreadable. */
+    loadJournal() {
         try {
             if (existsSync(this.journalPath)) {
                 for (const line of readFileSync(this.journalPath, "utf8").split("\n")) {
@@ -119,18 +234,25 @@ export class LocalLimiter {
                     this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));
                 }
             }
+            return true;
         } catch {
-            this.onceRefusal = "run_once_store_unreadable";
+            return false;
         }
     }
 
     /** Release the journal lock (tests, clean shutdown). Run-once rules are refused afterwards. */
     close() {
+        this.closed = true;
+        if (this.timer) clearInterval(this.timer);
+        this.timer = null;
         if (this.lockPath) {
-            try {
-                unlinkSync(this.lockPath);
-            } catch {
-                // already gone
+            // Remove the lock only while it is still ours: never another owner's.
+            if (this.ownsLock()) {
+                try {
+                    unlinkSync(this.lockPath);
+                } catch {
+                    // already gone
+                }
             }
             heldHere.delete(this.lockPath);
             this.lockPath = null;
@@ -211,7 +333,22 @@ export class LocalLimiter {
     async takeNow(rules) {
         const now = Date.now();
         const once = Array.isArray(rules) && rules.some((r) => typeof r?.key === "string" && r.key.startsWith(ONCE_PREFIX));
+        // A limiter that found the journal held tries again (the old owner's lease may have lapsed).
+        if (once && this.onceRefusal === "run_once_store_locked" && this.journalPath && !this.closed && !this.lockPath)
+            this.openJournal();
         if (once && this.onceRefusal !== null) return { ok: false, refused: this.onceRefusal };
+        if (once) {
+            // The lock must still be ours, and the journal is read again, so a redemption made
+            // by an earlier owner of this journal is always seen.
+            if (!this.ownsLock()) {
+                this.dropLock();
+                return { ok: false, refused: "run_once_store_locked" };
+            }
+            if (!this.loadJournal()) {
+                this.onceRefusal = "run_once_store_unreadable";
+                return { ok: false, refused: "run_once_store_unreadable" };
+            }
+        }
         const result = await takeAll(this, rules, now);
         if (once && result.ok === true) {
             const entries = rules
@@ -227,6 +364,12 @@ export class LocalLimiter {
                 // so this id cannot run in this process either (fail closed both ways).
                 this.onceRefusal = "run_once_store_unreadable";
                 return { ok: false, refused: "run_once_store_unreadable" };
+            }
+            // Still ours after the write? If the lock moved meanwhile, refuse: the id is burned,
+            // the call does not run (fail closed).
+            if (!this.ownsLock()) {
+                this.dropLock();
+                return { ok: false, refused: "run_once_store_locked" };
             }
         }
         this.prune(now);

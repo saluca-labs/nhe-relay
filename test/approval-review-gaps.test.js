@@ -13,7 +13,7 @@
 import { describe, it, expect } from "./expect.js";
 import { spawnSync } from "node:child_process";
 import { createServer as httpServer } from "node:http";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, utimesSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { handleLogin, handleMcp } from "../src/harness/mcp-server.js";
 import { loadHarnessConfig } from "../src/harness/config.js";
@@ -21,7 +21,7 @@ import {
   verifyApproval, redeemApproval, approvalMessage, signingKeyStrong,
   APPROVAL_SIGNING_KEY_MIN_LEN, APPROVAL_CONTRACT
 } from "../src/harness/approval-channel.js";
-import { LocalLimiter } from "../src/local-limiter.js";
+import { LocalLimiter, LOCK_LEASE_MS } from "../src/local-limiter.js";
 import { createServer as relayServer } from "../host/server.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
@@ -192,10 +192,12 @@ describe("T1.16 review gap 2: run once survives a restart and a second process, 
     expect(await redeemApproval({ take: r => third.take(r) }, approval())).toEqual({ ok: false, reason: "approval_run_once_store_locked" });
   });
 
-  it("a lock left by a process that is gone is taken over", async () => {
+  it("a lock left by a process that is gone is taken over once its lease has lapsed", async () => {
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
     const path = journalPath();
     writeFileSync(path + ".lock", `${dead} 0000000000000000`);
+    const lapsed = new Date(Date.now() - LOCK_LEASE_MS - 5_000);
+    utimesSync(path + ".lock", lapsed, lapsed);
     const lim = durableLimiter(path);
     expect(await redeemApproval({ take: r => lim.take(r) }, approval())).toEqual({ ok: true });
     lim.close();
@@ -314,7 +316,8 @@ describe("T1.16 review gap 3: a live approval channel can be held to the contrac
       expect(meta.source_path).toBe("contracts/tiresias-enterprise-approval/" + rel);
       expect(createHash("sha256").update(readFileSync(new URL(rel, DIR))).digest("hex")).toBe(meta.sha256);
     }
-    expect(PIN.server_side.repo).toBe("saluca-labs/tiresias-app-proxy");
+    expect(PIN.server_side.repo).toBe("salucallc/tiresias-app-proxy");
+    expect(PIN.server_side.checked_commit).toMatch(/^[0-9a-f]{40}$/);
     expect(PIN.server_side.verified).toBe(false);
     expect(PIN.server_side.check).toContain("tools/approval-conformance.mjs");
   });
