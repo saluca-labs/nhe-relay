@@ -3,7 +3,8 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Usage: node tools/guard-mutations.mjs [name-filter]   (exit 1 if any mutant survives or cannot
+// be applied, or if the filter matches no mutant)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -108,6 +109,10 @@ const MUTANTS = [
   { name: "installer I26: malformed revocation list not refused", file: "tools/verify-installer.mjs", from: 'if (revoked === null) return { ok: false, problems: [{ path: "(revocation list)", reason: "revocation list is malformed or unreadable" }] };', to: "" },
   { name: "installer I27: revoked key not refused", file: "tools/verify-installer.mjs", from: 'if (revoked.has(manifest.key_id)) return { ok: false, problems: [{ path: MANIFEST, reason: "key is revoked" }] };', to: "" },
   { name: "installer I28: anti-rollback check removed", file: "tools/verify-installer.mjs", from: 'if (cmp < 0) return { ok: false, problems: [{ path: MANIFEST, reason: `version ${manifest.version} is lower than installed ${opts.installedVersion}` }] };', to: "" },
+  { name: "installer I29: a value-less --installed-version or --revoked-keys is skipped", file: "tools/verify-installer.mjs", from: "if (v === null) {", to: "if (false) {" },
+  { name: "installer I30: an empty or flag-like value is taken as the value", file: "tools/verify-installer.mjs", from: 'if (typeof v !== "string" || v.trim() === "" || v.startsWith("--")) return null;', to: 'if (typeof v !== "string") return null;' },
+  { name: "installer I31: an unreadable revoked-keys list is skipped", file: "tools/verify-installer.mjs", from: "log(`REFUSED (revocation list): revoked-keys list cannot be read: ${revokedKeysPath} (${e.code ?? e.message})`);\n            return 1;", to: 'opts.revocationList = "";' },
+  { name: "installer I32: a non-numeric version segment is read as 0", file: "tools/verify-installer.mjs", from: "if (!pa.every((s) => DIGITS.test(s)) || !pb.every((s) => DIGITS.test(s))) throw new Error(`invalid version: ${a} or ${b}`);", to: "" },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
@@ -117,8 +122,16 @@ function pattern(from) {
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
+// Optional argument: run only the mutants whose name contains it (e.g. "installer I2").
+const only = process.argv[2];
+const RUN = only ? MUTANTS.filter((m) => m.name.includes(only)) : MUTANTS;
+if (RUN.length === 0) {
+  console.log(`CANNOT TELL  no mutant name contains ${JSON.stringify(only)}`);
+  process.exit(1);
+}
+
 let bad = 0;
-for (const m of MUTANTS) {
+for (const m of RUN) {
   const orig = readFileSync(m.file, "utf8");
   const re = pattern(m.from);
   if (!re.test(orig)) {
@@ -141,5 +154,5 @@ for (const m of MUTANTS) {
     writeFileSync(m.file, orig);
   }
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
+console.log(bad === 0 ? `all ${RUN.length} mutants killed` : `${bad} mutant(s) not killed`);
 process.exit(bad === 0 ? 0 : 1);

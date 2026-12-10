@@ -49,15 +49,28 @@ node tools/verify-installer.mjs <artefact-dir> --pubkey <trusted-public.pem>
 ```
 
 Exit 0: every check holds. Exit 1: refused, one `REFUSED <path>: <reason>` line per problem.
-Exit 2: usage (no directory, no trusted key, a key that is not Ed25519).
+Exit 2: usage (no directory, no trusted key, a key that is not Ed25519, or `--installed-version`
+/ `--revoked-keys` given with no value).
+
+**Decided (coordinator, 2026-12-09, fail-closed rule): in T1.00a, anti-rollback and revocation
+are optional inputs, enforced whenever supplied.** Leaving a flag out means the caller has no
+installed version (first install) or no revocation list. Giving a flag is a promise that the
+check runs: a flag with no value, an empty or blank value, or a value that is the next flag is a
+usage refusal (exit 2, `usage: <flag> needs a value ...`), never a skipped check. Whether the two
+become mandatory is decided together with T1.02, the consumer, and is on Cristian's list.
 
 `--installed-version <ver>`: anti-rollback. When the caller passes the version recorded as
-installed, a bundle whose version is lower is refused. No version (or null) means first install:
-allowed, and the caller records the version for next time.
+installed, a bundle whose version is lower is refused. The value must be dot-separated digits
+(`0.1.0`); anything else (`abc`, `1..2`, `0.1.x`) is refused as
+`manifest.json: installed version is not a valid version string`, never read as 0. No flag
+means first install: allowed, and the caller records the version for next time.
 
 `--revoked-keys <file>`: key revocation. The file is a list of 64-char lowercase hex key ids,
 one per line, `#` for comments. A bundle signed by a key whose id is listed is refused. A file
-that cannot be read or contains a malformed line is itself a refusal (cannot tell is never a pass).
+that cannot be read (missing, a directory, no permission) is refused as
+`(revocation list): revoked-keys list cannot be read: <file> (<code>)`, and a file with a
+malformed line as `(revocation list): revocation list is malformed or unreadable` (cannot tell
+is never a pass).
 
 The trusted key always comes from the caller. The verifier never uses a key the artefact
 carries: a bundle that ships the key it was signed with proves nothing (the T1.02 audit finding
@@ -84,7 +97,10 @@ Refused, each naming the file:
 | a manifest path with a trailing dot (Windows strips it) | `<path>: unsafe or malformed path in manifest` |
 | a bundle whose version is lower than the installed one | `manifest.json: version ... is lower than installed ...` |
 | a bundle signed by a key listed in the revoked-keys file | `manifest.json: key is revoked` |
-| a revoked-keys file that is unreadable or malformed | `(revocation list): revocation list is malformed or unreadable` |
+| a revoked-keys file that cannot be read (missing, a directory) | `(revocation list): revoked-keys list cannot be read: <file> (<code>)` |
+| a revoked-keys file with a malformed line | `(revocation list): revocation list is malformed or unreadable` |
+| an installed version that is not dot-separated digits | `manifest.json: installed version is not a valid version string` |
+| `--installed-version` or `--revoked-keys` with no value, an empty value, or a flag as value | `usage: <flag> needs a value ...` (exit 2) |
 
 ## How T1.02 consumes it
 
@@ -149,6 +165,10 @@ green again with the guard restored:
 | I26 malformed revocation list not refused | a malformed revocation list is refused; an unreadable revocation list (null) is refused |
 | I27 revoked key not refused | a bundle signed by a revoked key is refused |
 | I28 anti-rollback check removed | a bundle whose version is lower than the installed one is refused |
+| I29 a value-less `--installed-version` or `--revoked-keys` is skipped | the five CLI tests for no value, a flag as value, and an empty value |
+| I30 an empty or flag-like value is taken as the value | `--installed-version` and `--revoked-keys` empty string; `--installed-version` followed by another flag; blank version |
+| I31 an unreadable revoked-keys list is skipped | `--revoked-keys` unreadable (no such file, or a directory) |
+| I32 a non-numeric version segment is read as 0 | `--installed-version` unreadable (not a version); compareVersions: ordering |
 
 The junction test found a real gap during the work: on Windows, `lstat` and `readlink` do not
 report a directory junction as a link, so the first verifier walked into it. The walk now counts
@@ -190,11 +210,49 @@ $ # node host/server.js from the verified artefact, NHE_RELAY_PORT=18787, RELAY_
 GET /health 200 {"ok":true,"service":"nhe-relay","version":"0.1.0","enabled":false,"config":"ok"}
 ```
 
+## Evidence: the optional checks fail closed (2026-12-09)
+
+A fresh artefact built from this branch with a throwaway key (private half deleted after the
+build; key id `4579d019...1361`), then every value form of the two optional flags:
+
+```
+$ node tools/verify-installer.mjs <work>/nhe-relay-0.1.0 --pubkey <work>/p.pem
+OK nhe-relay 0.1.0: 56 files verified, signature by key 4579d0192178380b97c997e3048af138f217503fbae208f5fcbc6954a8921361
+(exit 0)
+$ ... --installed-version 0.1.0
+OK nhe-relay 0.1.0: 56 files verified, ...                                 (exit 0)
+$ ... --installed-version 0.2.0
+REFUSED manifest.json: version 0.1.0 is lower than installed 0.2.0         (exit 1)
+$ ... --installed-version
+usage: --installed-version needs a value; the check is enforced whenever the flag is given, never skipped   (exit 2)
+$ ... --installed-version ""
+usage: --installed-version needs a value; ...                              (exit 2)
+$ ... --installed-version 1..2
+REFUSED manifest.json: installed version is not a valid version string     (exit 1)
+$ ... --revoked-keys <work>/other.txt        # lists another key id
+OK nhe-relay 0.1.0: 56 files verified, ...                                 (exit 0)
+$ ... --revoked-keys <work>/revoked.txt      # lists this key id
+REFUSED manifest.json: key is revoked                                      (exit 1)
+$ ... --revoked-keys
+usage: --revoked-keys needs a value; ...                                   (exit 2)
+$ ... --revoked-keys ""
+usage: --revoked-keys needs a value; ...                                   (exit 2)
+$ ... --revoked-keys <work>/missing.txt
+REFUSED (revocation list): revoked-keys list cannot be read: <work>/missing.txt (ENOENT)   (exit 1)
+```
+
+Before the fix, the new CLI tests were run against the old verifier: 8 of 49 failed (the
+value-less, empty, flag-as-value, unreadable-list and non-numeric-version cases, and
+compareVersions on `""` and `1..2`), because the old CLI skipped the check and exited 0. With
+the fix: 49 of 49 pass, the full `node --test` 562 of 562, and installer mutants I1-I32 are all
+killed (I29: 5 tests red, I30: 4, I31: 1, I32: 2).
+
 ## How to re-check
 
 ```bash
-node --test test/installer.test.js        # 39 pass
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I28 included
+node --test test/installer.test.js        # 49 pass
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I32 included
+node tools/guard-mutations.mjs "installer I3"   # a subset by name: I3, I30-I32
 git worktree add ../relay-342290f 342290f # then build there with your own throwaway key:
 node tools/build-installer.mjs --key <your.key.pem> --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem>

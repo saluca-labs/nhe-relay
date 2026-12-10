@@ -342,6 +342,105 @@ describe("build-installer: fails closed", () => {
     });
 });
 
+/** Run the verify CLI on dir with the trusted key and the extra arguments as given. */
+function cliWith(dir, extra) {
+    const r = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath, ...extra], { encoding: "utf8" });
+    return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+}
+
+// The two optional inputs (anti-rollback, revocation) are enforced whenever they are supplied:
+// a flag given with no value, an empty value, or a list that cannot be read is a refusal with
+// the reason named, never a skipped check (review of PR #18 at c6dd11ac2bd3).
+describe("verify-installer CLI: --installed-version and --revoked-keys fail closed", () => {
+    it("--installed-version valid: lower is refused (exit 1), equal is allowed (exit 0)", async () => {
+        const dir = await fresh();
+        const lower = cliWith(dir, ["--installed-version", "0.2.0"]);
+        assert.equal(lower.status, 1, lower.out);
+        assert.match(lower.out, /REFUSED manifest\.json: version 0\.1\.0 is lower than installed 0\.2\.0/);
+        const same = cliWith(dir, ["--installed-version", "0.1.0"]);
+        assert.equal(same.status, 0, same.out);
+        assert.match(same.out, /^OK nhe-relay 0\.1\.0/m);
+    });
+
+    it("--installed-version with no value (last argument): usage refusal naming the flag, exit 2", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, ["--installed-version"]);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.out, /--installed-version needs a value/);
+        assert.doesNotMatch(c.out, /^OK /m);
+    });
+
+    it("--installed-version followed by another flag: the flag is not taken as the value, exit 2", async () => {
+        const dir = await fresh();
+        const c = spawnSync(process.execPath, [VERIFY, dir, "--installed-version", "--pubkey", pubPath], { encoding: "utf8" });
+        assert.equal(c.status, 2, c.stdout);
+        assert.match(c.stdout, /--installed-version needs a value/);
+    });
+
+    it("--installed-version empty string: usage refusal naming the flag, exit 2", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, ["--installed-version", ""]);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.out, /--installed-version needs a value/);
+    });
+
+    it("--installed-version unreadable (not a version): refused, exit 1, reason named", async () => {
+        const dir = await fresh();
+        for (const v of ["abc", "1..2", "0.1.x", " "]) {
+            const c = cliWith(dir, ["--installed-version", v]);
+            assert.equal(c.status, v === " " ? 2 : 1, `${JSON.stringify(v)}: ${c.out}`);
+            if (v !== " ") assert.match(c.out, /REFUSED manifest\.json: installed version is not a valid version string/);
+        }
+    });
+
+    it("--revoked-keys valid: a listed key is refused (exit 1), an unlisted key is allowed (exit 0)", async () => {
+        const dir = await fresh();
+        const listed = join(work, `revoked-listed-${n}.txt`);
+        writeFileSync(listed, "# revoked\n" + keyId(loadPublicKey(K.pub)) + "\n");
+        const r = cliWith(dir, ["--revoked-keys", listed]);
+        assert.equal(r.status, 1, r.out);
+        assert.match(r.out, /REFUSED manifest\.json: key is revoked/);
+        const other = join(work, `revoked-other-${n}.txt`);
+        writeFileSync(other, "a".repeat(64) + "\n");
+        const ok = cliWith(dir, ["--revoked-keys", other]);
+        assert.equal(ok.status, 0, ok.out);
+    });
+
+    it("--revoked-keys with no value (last argument): usage refusal naming the flag, exit 2", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, ["--revoked-keys"]);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.out, /--revoked-keys needs a value/);
+        assert.doesNotMatch(c.out, /^OK /m);
+    });
+
+    it("--revoked-keys empty string: usage refusal naming the flag, exit 2", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, ["--revoked-keys", ""]);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.out, /--revoked-keys needs a value/);
+    });
+
+    it("--revoked-keys unreadable (no such file, or a directory): refused, exit 1, reason named", async () => {
+        const dir = await fresh();
+        for (const p of [join(work, "no-such-revocation-list.txt"), work]) {
+            const c = cliWith(dir, ["--revoked-keys", p]);
+            assert.equal(c.status, 1, `${p}: ${c.out}`);
+            assert.match(c.out, /REFUSED \(revocation list\): revoked-keys list cannot be read/);
+            assert.doesNotMatch(c.out, /^OK /m);
+        }
+    });
+
+    it("--revoked-keys malformed: refused, exit 1, reason named", async () => {
+        const dir = await fresh();
+        const bad = join(work, `revoked-bad-${n}.txt`);
+        writeFileSync(bad, "not-a-key-id\n");
+        const c = cliWith(dir, ["--revoked-keys", bad]);
+        assert.equal(c.status, 1, c.out);
+        assert.match(c.out, /REFUSED \(revocation list\): revocation list is malformed or unreadable/);
+    });
+});
+
 describe("verify-installer: anti-rollback and key revocation", () => {
     it("a bundle whose version is lower than the installed one is refused", async () => {
         const dir = await fresh();
@@ -399,6 +498,8 @@ describe("verify-installer: anti-rollback and key revocation", () => {
         assert.equal(compareVersions("1.0.0", "0.9.9"), 1);
         assert.equal(compareVersions("0.1", "0.1.0"), 0);
         assert.throws(() => compareVersions("a.b.c", "0.1.0"), /invalid version/);
+        assert.throws(() => compareVersions("0.1.0", ""), /invalid version/);
+        assert.throws(() => compareVersions("0.1.0", "1..2"), /invalid version/);
     });
 
     it("parseRevocationList: valid, empty and malformed", () => {

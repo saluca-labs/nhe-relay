@@ -19,7 +19,9 @@
 // sha256; no file, link or other entry exists that the manifest does not name. Optional checks
 // when the caller supplies them: anti-rollback (a bundle whose version is lower than the version
 // recorded as installed is refused) and key revocation (a bundle signed by a key whose id is in a
-// revoked-keys list is refused; an unreadable or malformed list is itself a refusal).
+// revoked-keys list is refused; an unreadable or malformed list is itself a refusal). Optional
+// means "enforced whenever supplied": either flag given with no value or an empty value is a
+// usage refusal (exit 2), never a skipped check.
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from "node:fs";
@@ -34,6 +36,7 @@ const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 const HEX64 = /^[0-9a-f]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const DIGITS = /^[0-9]+$/;
 
 /** True for a plain relative path: forward slashes, no empty, "." or ".." segment, no drive, no
  *  Windows reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, any case, with or without
@@ -71,15 +74,17 @@ export function sha256File(path) {
     });
 }
 
-/** Compare two dot-separated numeric version strings. Returns -1, 0, or 1. Throws on non-numeric. */
+/** Compare two dot-separated numeric version strings. Returns -1, 0, or 1. Throws when either is
+ *  not a version: every segment must be one or more digits, so "", "1..2" and " " are refused
+ *  rather than read as 0. */
 export function compareVersions(a, b) {
     const pa = String(a).split(".");
     const pb = String(b).split(".");
+    if (!pa.every((s) => DIGITS.test(s)) || !pb.every((s) => DIGITS.test(s))) throw new Error(`invalid version: ${a} or ${b}`);
     const len = Math.max(pa.length, pb.length);
     for (let i = 0; i < len; i++) {
         const da = Number(pa[i] ?? 0);
         const db = Number(pb[i] ?? 0);
-        if (!Number.isFinite(da) || !Number.isFinite(db)) throw new Error(`invalid version: ${a} or ${b}`);
         if (da < db) return -1;
         if (da > db) return 1;
     }
@@ -259,19 +264,33 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
     return { ok: problems.length === 0, problems, manifest };
 }
 
+/** The value after a flag, or null when there is none: end of the arguments, an empty or
+ *  blank string, or the next flag. A flag given with no value is never treated as not given. */
+function flagValue(args) {
+    const v = args[0];
+    if (typeof v !== "string" || v.trim() === "" || v.startsWith("--")) return null;
+    return args.shift();
+}
+
 /** CLI. Returns the exit code; prints one line per problem. */
 export async function main(argv, log = console.log) {
     const args = [...argv];
     let dir = null;
     let pub = null;
     let installedVersion = undefined;
-    let revokedKeysPath = null;
+    let revokedKeysPath = undefined;
     while (args.length) {
         const a = args.shift();
-        if (a === "--pubkey") pub = args.shift() ?? null;
-        else if (a === "--installed-version") installedVersion = args.shift() ?? undefined;
-        else if (a === "--revoked-keys") revokedKeysPath = args.shift() ?? null;
-        else if (dir === null && !a.startsWith("--")) dir = a;
+        if (a === "--pubkey") pub = flagValue(args);
+        else if (a === "--installed-version" || a === "--revoked-keys") {
+            const v = flagValue(args);
+            if (v === null) {
+                log(`usage: ${a} needs a value; the check is enforced whenever the flag is given, never skipped`);
+                return 2;
+            }
+            if (a === "--installed-version") installedVersion = v;
+            else revokedKeysPath = v;
+        } else if (dir === null && !a.startsWith("--")) dir = a;
         else {
             log(`usage: unknown argument ${a}`);
             return 2;
@@ -294,11 +313,12 @@ export async function main(argv, log = console.log) {
     }
     const opts = {};
     if (installedVersion !== undefined) opts.installedVersion = installedVersion;
-    if (revokedKeysPath !== null) {
+    if (revokedKeysPath !== undefined) {
         try {
             opts.revocationList = readFileSync(revokedKeysPath, "utf8");
-        } catch {
-            opts.revocationList = null;
+        } catch (e) {
+            log(`REFUSED (revocation list): revoked-keys list cannot be read: ${revokedKeysPath} (${e.code ?? e.message})`);
+            return 1;
         }
     }
     const r = await verifyInstaller(resolve(dir), key, opts);
