@@ -4,11 +4,13 @@
   "source_commit": "b1c396f5a8adbb0857fb10152e7564898274dc7b",
   "note": "Contract defined in nhe-relay for T1.16; source_commit is the nhe-relay commit that holds these exact files. The golden signatures are real HMAC-SHA-256 values under the test-only setup key, and every signed case pins its signing input (signed_message) byte for byte. test/approval-channel.test.js runs every case on both sides against the approval channel fixture; tools/approval-conformance.mjs runs the same contract against a live approval channel.",
   "server_side": {
-    "repo": "saluca-labs/tiresias-app-proxy",
+    "repo": "salucallc/tiresias-app-proxy",
     "endpoint": "POST /cp/enterprise/approval",
     "verified": false,
-    "status": "Not yet proven against a live tiresias-app-proxy implementation: none was available to this change (2026-12-06). Until the check below passes against it, the server side is proven only by the fixture.",
-    "check": "APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <approval endpoint> [--signed <signed approval json> with APPROVAL_CONFORMANCE_SIGNING_KEY]"
+    "status": "Not verified. Checked 2026-12-09 against salucallc/tiresias-app-proxy origin/master b5dc28a8: no code there serves POST /cp/enterprise/approval or speaks tiresias.enterprise.approval/v1 (no proposal_nonce, no signed decision in this contract's signing input). Its approval gateway is POST /v1/approval/proposals, contract tiresias.approval/v1, which takes proposals from tiresias-zt (install, agent, acting_as, method, path), not from the relay. The conformance check below therefore cannot pass against it, so verified stays false and the server side is proven only by the fixture until tiresias-app-proxy implements this endpoint (or the relay is moved onto tiresias.approval/v1).",
+    "check": "APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <approval endpoint> [--signed <signed approval json> with APPROVAL_CONFORMANCE_SIGNING_KEY]",
+    "checked_commit": "b5dc28a8bf20c0855fdbfd6cd4beeea63f7b4d06",
+    "checked_on": "2026-12-09"
   },
   "files": {
     "v1/schema.json": {
