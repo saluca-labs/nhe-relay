@@ -95,3 +95,39 @@ prev_digest links, revisions are consecutive, and the workspace_id is consistent
 | W5 | reuseLeftover accepts undefined unpushed_commits | 1 (cannot tell) |
 | W6 | reuseLeftover accepts wrong entity_id | 1 |
 | W7 | reuseLeftover accepts a cleaned workspace | 1 |
+## Host driver (2026-12-05): the workspace on disk
+
+The sealed lifecycle above touched no disk and trusted the caller's push counters (code-reality
+audit 2026-11-20: THEATER). `host/workspace-driver.js` is the part that acts on a real
+repository with real git. It runs on the Node host only; the Worker entry `src/index.js` never
+imports it (a test walks the import graph from `src/index.js` and fails on any `host/` file or
+`node:` module).
+
+| Call | What git does | Refuses when |
+|---|---|---|
+| `createTaskWorkspace` | `git worktree add -b <task branch> <root>/task-<task_id> <base>`; the sealed history goes in the worktree's git admin dir, never the working tree | anything sits at the task path, git still lists a worktree there, or the task branch already exists |
+| `reuseTaskWorkspace` | `git status --porcelain --untracked-files=all` and `git rev-list --count HEAD --not --remotes`, measured by the driver | not provably the task's own (below), or anything uncommitted, untracked or not on a remote ref |
+| `cleanTaskWorkspace` | `git worktree remove` (never `--force`), `git worktree prune`, compare-and-delete of the local task branch | not provably the task's own, or anything uncommitted or unpushed |
+
+Provably the task's own: the path is a plain directory (not a symlink or a Windows junction),
+its `.git` is a plain file pointing at a plain admin dir under `<common dir>/worktrees`, git
+lists it as a worktree of this repository, the sealed history verifies end to end under the
+relay key, its last revision names this task, entity, repo, path and branch and is active, and
+that branch is checked out. Anything git cannot answer is a refusal.
+
+### How a person re-checks it
+
+1. `node --test test/workspace-driver.test.js` builds throwaway repositories in the OS temp
+   directory and runs the driver against real git: 26 tests, each refusal asserted by reason.
+2. `node tools/guard-mutations.mjs` includes driver mutants D1-D8; each must be killed.
+
+| Planted fault | Tests that went red |
+|---|---|
+| D1 uncommitted changes ignored | 3 |
+| D2 unpushed commits ignored | 2 |
+| D3 a junction or link accepted as the workspace | 1 |
+| D4 create proceeds over a leftover | 2 |
+| D5 clean does not remove the worktree | 4 |
+| D6 sealed history not verified | 2 |
+| D7 another task's workspace accepted | 1 |
+| D8 Worker entry imports the driver | 1 |
