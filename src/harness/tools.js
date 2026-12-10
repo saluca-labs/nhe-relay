@@ -42,13 +42,14 @@ export const PROTOCOL_VERSION = "2025-06-18";
 export const TOOLS = [
   {
     name: "soul.session_init",
-    description: "Initialize a soul session for the employee entity. Returns a session id and the genesis state root.",
+    description: "Initialize a soul session for the employee agent: loads memories, global state and summary into a session payload.",
     inputSchema: {
       type: "object",
       properties: {
+        session_id: { type: "string", description: "The session id the harness chose for this session" },
         persona: { type: "string", description: "The persona id for this entity" }
       },
-      required: ["persona"]
+      required: ["session_id"]
     }
   },
   {
@@ -58,7 +59,8 @@ export const TOOLS = [
       type: "object",
       properties: {
         query: { type: "string", description: "Natural-language search query" },
-        k: { type: "integer", description: "Max results (1-10)", minimum: 1, maximum: 10 }
+        k: { type: "integer", description: "Max results (1-10)", minimum: 1, maximum: 10 },
+        session_id: { type: "string", description: "Optional: restrict to one session" }
       },
       required: ["query"]
     }
@@ -69,10 +71,11 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        session_id: { type: "string", description: "The session id from soul.session_init" },
         content: { type: "string", description: "The memory content to persist" },
         topics: { type: "array", items: { type: "string" }, description: "Topic tags for routing" }
       },
-      required: ["content"]
+      required: ["session_id", "content"]
     }
   },
   {
@@ -85,18 +88,37 @@ export const TOOLS = [
   },
   {
     name: "soul.walkthrough",
-    description: "Submit a task walkthrough artifact with evidence (D21). Every agent task ends with a walkthrough: a summary, files touched, command output, and turn receipt links. The artifact is hashed into the turn chain with an HMAC receipt. A task with no evidence is marked no_evidence and is never reported as done.",
+    description: "End a task with a walkthrough artifact (D21 item 1). Evidence is the turn receipts of this task: cite each tools/call result's _meta.turn ({tool, outcome, ts, receipt}) verbatim; the relay re-verifies every one and refuses the walkthrough if any does not verify. Files touched, command output and screenshots (name and SHA-256) are recorded as claims but never count as evidence on their own. The relay hashes the turns into the task's turn chain, seals the artifact and stores it in the local soul-svc before answering. With no attested evidence the outcome is no_evidence, never done; done needs at least one turn with outcome ok. soul.workspace_clean needs this artifact.",
     inputSchema: {
       type: "object",
       properties: {
         task_id: { type: "string", description: "The task identifier, e.g. T3.05" },
+        session_id: { type: "string", description: "The soul session the artifact is stored under (from soul.session_init)" },
         summary: { type: "string", description: "A summary of what was done" },
-        files_touched: { type: "array", items: { type: "string" }, description: "Paths of files modified or created" },
-        command_output: { type: "string", description: "Test or build output as evidence" },
-        turn_receipts: { type: "array", items: { type: "string" }, description: "HMAC receipt hex strings from tool calls in this task" },
-        requested_outcome: { type: "string", description: "Requested outcome: done, blocked, or no_evidence. Forced to no_evidence when evidence is empty." }
+        turn_receipts: {
+          type: "array",
+          description: "The _meta.turn of each tools/call in this task, in time order",
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string" },
+              outcome: { type: "string" },
+              ts: { type: "integer" },
+              receipt: { type: "string" }
+            },
+            required: ["tool", "outcome", "ts", "receipt"]
+          }
+        },
+        files_touched: { type: "array", items: { type: "string" }, description: "Claim: paths of files modified or created" },
+        command_output: { type: "string", description: "Claim: test or build output" },
+        screenshots: {
+          type: "array",
+          description: "Claim: screenshots by name and SHA-256 of the image bytes",
+          items: { type: "object", properties: { name: { type: "string" }, sha256: { type: "string" } }, required: ["name", "sha256"] }
+        },
+        requested_outcome: { type: "string", description: "done, blocked or no_evidence. Forced to no_evidence without attested evidence." }
       },
-      required: ["task_id", "summary"]
+      required: ["task_id", "session_id", "summary"]
     }
   },
   {
@@ -171,14 +193,16 @@ export const TOOLS = [
   },
   {
     name: "soul.workspace_clean",
-    description: "Clean a workspace on task completion (D21 item 6). Transitions the workspace from active to cleaned. A cleaned workspace cannot be reused or cleaned again. Requires a valid receipt and the requesting identity must match.",
+    description: "Clean a workspace on task completion (D21 item 6). Transitions the workspace from active to cleaned. A cleaned workspace cannot be reused or cleaned again. Requires a valid receipt and the requesting identity must match, and the sealed walkthrough of the same task (D21 item 1) with its receipt: every task ends with a walkthrough.",
     inputSchema: {
       type: "object",
       properties: {
         workspace: { type: "object", description: "The current sealed workspace revision" },
-        receipt: { type: "string", description: "The receipt for the current revision" }
+        receipt: { type: "string", description: "The receipt for the current revision" },
+        walkthrough: { type: "object", description: "The sealed walkthrough artifact of this task, from soul.walkthrough" },
+        walkthrough_receipt: { type: "string", description: "The receipt of that walkthrough" }
       },
-      required: ["workspace", "receipt"]
+      required: ["workspace", "receipt", "walkthrough", "walkthrough_receipt"]
     }
   },
   {
@@ -206,6 +230,47 @@ export const TOOLS = [
     }
   }
 ];
+
+/**
+ * The relay soul.* tools that are forwarded to the soul-svc MCP server, and the soul-svc tool
+ * each one calls. soul-svc names its tools soul_<name> (mcp_server.py _TOOL_CATALOG) and answers
+ * "unknown tool" for anything else, so the name is mapped explicitly here, never derived by
+ * stripping the "soul." prefix. `rename` maps a relay argument name to the soul-svc one where
+ * the two differ. contracts/soul-mcp/tools.json pins the soul-svc side; the contract test fails
+ * when a target here is missing from it.
+ */
+export const SOUL_FORWARD = Object.freeze({
+  "soul.session_init": Object.freeze({ tool: "soul_session_init", rename: Object.freeze({}) }),
+  "soul.memory_search": Object.freeze({ tool: "soul_memory_search", rename: Object.freeze({ k: "limit" }) }),
+  "soul.memory_write": Object.freeze({ tool: "soul_memory_write", rename: Object.freeze({}) }),
+  "soul.identity": Object.freeze({ tool: "soul_identity", rename: Object.freeze({}) })
+});
+
+/** The relay soul.* tools handled inside the relay (sealed into its own chain), never forwarded. */
+export const SOUL_LOCAL = Object.freeze([
+  "soul.walkthrough",
+  "soul.plan_post",
+  "soul.plan_revise",
+  "soul.workspace_create",
+  "soul.workspace_reuse",
+  "soul.workspace_clean"
+]);
+
+/**
+ * Build the soul-svc tools/call params for a forwarded relay tool. Throws for a soul.* tool that
+ * has no mapping, so an unmapped tool fails closed in the relay instead of reaching soul-svc
+ * under a name it does not know.
+ * @param {string} toolName relay tool name, e.g. "soul.session_init"
+ * @param {object} args the harness arguments
+ * @returns {{ name: string, arguments: object }}
+ */
+export function soulCallParams(toolName, args) {
+  const m = Object.hasOwn(SOUL_FORWARD, toolName) ? SOUL_FORWARD[toolName] : undefined;
+  if (!m) throw new Error(`no soul-svc mapping for ${toolName}`);
+  const out = {};
+  for (const [k, v] of Object.entries(args ?? {})) out[Object.hasOwn(m.rename, k) ? m.rename[k] : k] = v;
+  return { name: m.tool, arguments: out };
+}
 
 /** Return the tool names as an array. */
 export function toolNames() {

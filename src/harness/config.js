@@ -121,6 +121,26 @@ function validateApproval(raw) {
 }
 
 /**
+ * The soul block points at one soul-svc MCP server. soul-svc mounts it at /mcp/sse with the SSE
+ * transport, and only when it runs with SOUL_MCP_EXPECTED_AGENT_ID set: one soul-svc instance
+ * serves one agent, and `secret` must name a bearer that resolves to that agent. `transport` is
+ * "sse" (what soul-svc serves) or "http" (a single JSON-RPC POST, for a streamable-HTTP MCP
+ * endpoint). A url ending in /sse with transport "http" is refused: a POST to an SSE route never
+ * reaches the MCP server.
+ */
+const SOUL_TRANSPORTS = ["sse", "http"];
+function validateSoul(raw) {
+  const where = "harness.soul";
+  const base = validateBackend(raw, where, ["url", "secret", "timeout_ms", "transport"]);
+  const transport = raw.transport === undefined ? "http" : raw.transport;
+  if (!SOUL_TRANSPORTS.includes(transport))
+    fail(`${where}.transport`, `must be one of ${SOUL_TRANSPORTS.join(", ")}`);
+  if (transport !== "sse" && /\/sse\/?$/.test(new URL(base.url).pathname))
+    fail(`${where}.transport`, "the url is an SSE endpoint (soul-svc mounts /mcp/sse); set transport to \"sse\"");
+  return { url: base.url, secret: base.secret, timeoutMs: base.timeoutMs, transport };
+}
+
+/**
  * Validate the harness config section. Returns null when undefined (harness mode is off).
  * Throws HarnessConfigError on any validation failure.
  * @param {object|undefined} raw
@@ -148,7 +168,7 @@ export function loadHarnessConfig(raw) {
     empIds.add(e.id);
   }
 
-  const soul = o.soul !== undefined ? validateBackend(o.soul, "harness.soul", ["url", "secret", "timeout_ms"]) : null;
+  const soul = o.soul !== undefined ? validateSoul(o.soul) : null;
   const knowledge = o.knowledge !== undefined ? validateBackend(o.knowledge, "harness.knowledge", ["url", "secret", "timeout_ms", "k"]) : null;
   const tiresias = o.tiresias !== undefined ? validateTiresias(o.tiresias) : null;
   const approval = o.approval !== undefined ? validateApproval(o.approval) : null;

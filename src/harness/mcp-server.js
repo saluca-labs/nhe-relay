@@ -14,12 +14,12 @@
 // Methods: initialize, notifications/initialized, tools/list, tools/call.
 
 import { issueToken, verifyToken, extractBearer } from "./login.js";
-import { TOOLS, findTool, PROTOCOL_VERSION } from "./tools.js";
+import { TOOLS, findTool, PROTOCOL_VERSION, SOUL_LOCAL, soulCallParams } from "./tools.js";
 import { findEmployee } from "./config.js";
 import { hasGrant } from "./grants.js";
 import { decide } from "./tiresias-decision.js";
-import { keyedId, issueReceipt } from "../chain.js";
-import { createWalkthrough } from "./walkthrough.js";
+import { issueReceipt } from "../chain.js";
+import { createWalkthrough, verifyWalkthrough, turnReceiptFields, isLocalSoulUrl, walkthroughStoreParams } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
 import { createProposal, verifyApproval, redeemApproval, APPROVAL_CONTRACT } from "./approval-channel.js";
@@ -164,6 +164,7 @@ export async function handleMcp(request, env, deps) {
  * Handle soul.workspace_create, soul.workspace_reuse and soul.workspace_clean locally
  * (D21 item 6). The workspace lifecycle is sealed into the relay own chain, like the
  * walkthrough and the plan. The relay stores nothing; the caller holds each sealed revision.
+ * Cleaning needs a verified walkthrough for the same task (D21 item 1).
  */
 async function handleWorkspace(toolName, args, env, identity) {
   const hmacKey = env.RELAY_HMAC_KEY;
@@ -203,6 +204,16 @@ async function handleWorkspace(toolName, args, env, identity) {
   if (toolName === "soul.workspace_clean") {
     if (args.workspace?.entity_id !== identity.entityId)
       throw new Error("workspace belongs to another entity");
+    // Every task ends with a walkthrough (D21 item 1): the workspace of a task is not cleaned
+    // (the task is not closed) until a sealed walkthrough for that same task and entity is
+    // shown and verifies. Any outcome closes it, no_evidence included; only done means done.
+    const w = args.walkthrough;
+    if (typeof w !== "object" || w === null)
+      throw new Error("a sealed walkthrough for this task is required to clean its workspace");
+    if (w.entity_id !== identity.entityId || w.task_id !== args.workspace?.task_id)
+      throw new Error("the walkthrough is for another task or entity");
+    if (!(await verifyWalkthrough(hmacKey, w, args.walkthrough_receipt)))
+      throw new Error("the walkthrough does not verify");
     const { plan, receipt } = await cleanWorkspace(hmacKey, args.workspace, args.receipt, {
       entity_id: identity.entityId
     });
@@ -264,12 +275,12 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           // then dispatch with the clean arguments, so the backend never sees _approval.
           const emp = findEmployee(harness, identity.employeeId);
           if (!emp || !hasGrant(emp.grants, toolName)) {
-            const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+            const meta = await receiptFor(env, deps, identity, toolName, "denied");
             return {
               status: 200,
               body: {
                 jsonrpc: "2.0", id,
-                result: { isError: true, content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }], _meta: { receipt } }
+                result: { isError: true, content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }], _meta: meta }
               }
             };
           }
@@ -277,12 +288,12 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           // approval, or a counter store that cannot answer, is refused and the call is not run.
           const redeemed = await redeemApproval(deps, callerApproval);
           if (!redeemed.ok) {
-            const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+            const meta = await receiptFor(env, deps, identity, toolName, "denied");
             return {
               status: 200,
               body: {
                 jsonrpc: "2.0", id,
-                result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${redeemed.reason}. The call was not run.` }], _meta: { receipt } }
+                result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${redeemed.reason}. The call was not run.` }], _meta: meta }
               }
             };
           }
@@ -290,35 +301,35 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           try {
             approvedResult = await dispatchTool(toolName, cleanArgs, env, deps, identity, harness);
           } catch (e) {
-            const receipt = await receiptFor(env, deps, identity, toolName, "error");
+            const meta = await receiptFor(env, deps, identity, toolName, "error");
             return {
               status: 200,
               body: {
                 jsonrpc: "2.0", id,
-                result: { isError: true, content: [{ type: "text", text: `Backend error: ${e instanceof Error ? e.message : "unknown"}` }], _meta: { receipt } }
+                result: { isError: true, content: [{ type: "text", text: `Backend error: ${e instanceof Error ? e.message : "unknown"}` }], _meta: meta }
               }
             };
           }
-          const okReceipt = await receiptFor(env, deps, identity, toolName, "ok");
+          const okMeta = await receiptFor(env, deps, identity, toolName, "ok");
           if (approvedResult.structuredContent) {
             return {
               status: 200,
-              body: { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "text", text: JSON.stringify(approvedResult.structuredContent) }], structuredContent: approvedResult.structuredContent, _meta: { receipt: okReceipt } } }
+              body: { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "text", text: JSON.stringify(approvedResult.structuredContent) }], structuredContent: approvedResult.structuredContent, _meta: okMeta } }
             };
           }
           return {
             status: 200,
-            body: { jsonrpc: "2.0", id, result: { isError: false, content: approvedResult.content ?? [{ type: "text", text: JSON.stringify(approvedResult) }], _meta: { receipt: okReceipt } } }
+            body: { jsonrpc: "2.0", id, result: { isError: false, content: approvedResult.content ?? [{ type: "text", text: JSON.stringify(approvedResult) }], _meta: okMeta } }
           };
         }
         // The approval is invalid, denied or expired. Refuse; a retry with no _approval creates a
         // new proposal with a new approval id.
-        const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+        const meta = await receiptFor(env, deps, identity, toolName, "denied");
         return {
           status: 200,
           body: {
             jsonrpc: "2.0", id,
-            result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${verified.reason}. The call was not run.` }], _meta: { receipt } }
+            result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${verified.reason}. The call was not run.` }], _meta: meta }
           }
         };
       }
@@ -326,16 +337,16 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
       // No _approval: create a proposal at the approval channel. The call does not run.
       const proposal = await createProposal(deps, harness, identity, toolName, args);
       if (!proposal.ok) {
-        const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+        const meta = await receiptFor(env, deps, identity, toolName, "denied");
         return {
           status: 200,
           body: {
             jsonrpc: "2.0", id,
-            result: { isError: true, content: [{ type: "text", text: `Approval required but the approval channel is unavailable: ${proposal.reason}. The call was not run.` }], _meta: { receipt } }
+            result: { isError: true, content: [{ type: "text", text: `Approval required but the approval channel is unavailable: ${proposal.reason}. The call was not run.` }], _meta: meta }
           }
         };
       }
-      const pendingReceipt = await receiptFor(env, deps, identity, toolName, "supervised");
+      const pendingMeta = await receiptFor(env, deps, identity, toolName, "supervised");
       return {
         status: 200,
         body: {
@@ -343,14 +354,14 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           result: {
             isError: true,
             content: [{ type: "text", text: `Approval required: ${policyDecision.reason}. The call was not run. Pending approval id: ${proposal.approval_id} (${APPROVAL_CONTRACT})` }],
-            _meta: { receipt: pendingReceipt, approval_id: proposal.approval_id }
+            _meta: { ...pendingMeta, approval_id: proposal.approval_id }
           }
         }
       };
     }
 
     // Deny: the call does not run, no proposal is created.
-    const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+    const meta = await receiptFor(env, deps, identity, toolName, "denied");
     return {
       status: 200,
       body: {
@@ -359,7 +370,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         result: {
           isError: true,
           content: [{ type: "text", text: `Policy denied: ${policyDecision.reason}` }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -368,7 +379,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   // 1b. Grant check: the employee's grants must authorise this tool.
   const emp = findEmployee(harness, identity.employeeId);
   if (!emp || !hasGrant(emp.grants, toolName)) {
-    const receipt = await receiptFor(env, deps, identity, toolName, "denied");
+    const meta = await receiptFor(env, deps, identity, toolName, "denied");
     return {
       status: 200,
       body: {
@@ -377,7 +388,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         result: {
           isError: true,
           content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -388,7 +399,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   try {
     result = await dispatchTool(toolName, args, env, deps, identity, harness);
   } catch (e) {
-    const receipt = await receiptFor(env, deps, identity, toolName, "error");
+    const meta = await receiptFor(env, deps, identity, toolName, "error");
     return {
       status: 200,
       body: {
@@ -397,14 +408,24 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         result: {
           isError: true,
           content: [{ type: "text", text: `Backend error: ${e instanceof Error ? e.message : "unknown"}` }],
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
   }
 
+  // A backend that answers isError (soul-svc's "unknown tool", its foreign-identity refusal) is an
+  // error turn, not a success: it is passed on as isError and receipted as "error".
+  if (result.isError === true) {
+    const meta = await receiptFor(env, deps, identity, toolName, "error");
+    return {
+      status: 200,
+      body: { jsonrpc: "2.0", id, result: { isError: true, content: result.content ?? [], _meta: meta } }
+    };
+  }
+
   // 3. Receipt: every turn is receipted (D20).
-  const receipt = await receiptFor(env, deps, identity, toolName, "ok");
+  const meta = await receiptFor(env, deps, identity, toolName, "ok");
 
   if (result.structuredContent) {
     return {
@@ -416,7 +437,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
           isError: false,
           content: [{ type: "text", text: JSON.stringify(result.structuredContent) }],
           structuredContent: result.structuredContent,
-          _meta: { receipt }
+          _meta: meta
         }
       }
     };
@@ -430,7 +451,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
       result: {
         isError: false,
         content: result.content ?? [{ type: "text", text: JSON.stringify(result) }],
-        _meta: { receipt }
+        _meta: meta
       }
     }
   };
@@ -438,35 +459,38 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
 
 /**
  * Issue a receipt for a tool call. The receipt is an HMAC over the tool name, the entity id,
- * and the outcome, so it is verifiable without storing content.
+ * the outcome and the time, so it is verifiable without storing content. Returns the _meta
+ * block: { receipt, turn: { tool, outcome, ts, receipt } }.
  */
 async function receiptFor(env, deps, identity, toolName, outcome) {
   const key = env.RELAY_HMAC_KEY;
-  const sessionHash = await keyedId(key, "harness", identity.entityId);
   const ts = Math.floor((deps.now ? deps.now() : Date.now()) / 1000);
-  const receipt = await issueReceipt(key, {
-    entity_id: identity.entityId,
-    session_hash: sessionHash,
-    tool: toolName,
-    outcome,
-    ts
-  });
-  return receipt;
+  // The same fields walkthrough.js verifies a turn receipt against (turnReceiptFields), so a
+  // receipt handed back here can later be cited as attested evidence in a walkthrough.
+  const receipt = await issueReceipt(key, await turnReceiptFields(key, identity.entityId, { tool: toolName, outcome, ts }));
+  // `turn` is what a harness cites in soul.walkthrough turn_receipts, verbatim.
+  return { receipt, turn: { tool: toolName, outcome, ts, receipt } };
 }
 
 
 /**
- * Handle soul.walkthrough locally (D21 item 1). Creates a sealed walkthrough artifact
- * with a digest over its content and an HMAC receipt tying it to the relay key. The
- * artifact is returned to the caller; the relay stores nothing.
+ * Handle soul.walkthrough (D21 item 1). The relay seals the artifact (walkthrough.js: every
+ * turn receipt re-verified, hashed into the task's turn chain, digest and receipt), then
+ * stores it in the configured soul-svc with soul_memory_write before it answers. The store
+ * goes to a LOCAL soul-svc only (isLocalSoulUrl, the sovereignty rule); a soul-svc that is not
+ * local, or a write that fails, fails the call, so no walkthrough is reported that was not
+ * stored. Identity comes from the bearer token, never from the arguments.
  *
- * If the evidence block is empty, the outcome is forced to "no_evidence", and
- * isDone("no_evidence") is false, so a task with no evidence is never reported as done.
+ * With no attested evidence the outcome is "no_evidence", which is never done.
  */
-async function handleWalkthrough(args, env, identity) {
+async function handleWalkthrough(args, env, deps, identity, harness) {
   const hmacKey = env.RELAY_HMAC_KEY;
   if (typeof hmacKey !== "string" || hmacKey.length === 0)
     throw new Error("RELAY_HMAC_KEY not configured");
+  const cfg = harness.soul;
+  if (!cfg) throw new Error("soul backend not configured");
+  if (!isLocalSoulUrl(cfg.url))
+    throw new Error("walkthrough not stored: soul-svc is not local (sovereignty rule)");
 
   const { artifact, receipt } = await createWalkthrough(hmacKey, {
     employeeId: identity.employeeId,
@@ -475,13 +499,21 @@ async function handleWalkthrough(args, env, identity) {
     summary: args.summary,
     files_touched: args.files_touched,
     command_output: args.command_output,
+    screenshots: args.screenshots,
     turn_receipts: args.turn_receipts,
-    requested_outcome: args.requested_outcome
+    requested_outcome: args.requested_outcome,
+    ts: Math.floor((deps.now ? deps.now() : Date.now()) / 1000)
   });
 
+  const params = walkthroughStoreParams(args.session_id, artifact, receipt);
+  const stored = await soulCall(cfg, env, params, deps.fetcher);
+  if (stored.isError === true)
+    throw new Error("walkthrough not stored: soul-svc refused the write");
+
+  const out = { artifact, receipt, stored: { backend: "soul-svc", tool: params.name, session_id: params.arguments.session_id } };
   return {
-    structuredContent: { artifact, receipt },
-    content: [{ type: "text", text: JSON.stringify({ artifact, receipt }) }]
+    structuredContent: out,
+    content: [{ type: "text", text: JSON.stringify(out) }]
   };
 }
 
@@ -528,21 +560,21 @@ async function handlePlan(toolName, args, env, identity) {
  * For tiresias.policy_check, the relay calls the Tiresias policy API directly.
  */
 async function dispatchTool(toolName, args, env, deps, identity, harness) {
-  // soul.walkthrough is handled locally: the relay seals the artifact into its own
-  // chain. It is not forwarded to soul-svc, because the walkthrough is about the
-  // relay's chain, not the soul backend.
-  if (toolName === "soul.walkthrough") {
-    return await handleWalkthrough(args, env, identity);
-  }
-  // soul.plan_post and soul.plan_revise are handled locally for the same reason: the plan
-  // is sealed into the relay's own chain. Comment and Proceed are not harness tools.
-  if (toolName === "soul.plan_post" || toolName === "soul.plan_revise") {
-    return await handlePlan(toolName, args, env, identity);
-  }
-  // soul.workspace_* are handled locally: the workspace lifecycle is sealed into the
-  // relay own chain, like the walkthrough and the plan.
-  if (toolName === "soul.workspace_create" || toolName === "soul.workspace_reuse" || toolName === "soul.workspace_clean") {
-    return await handleWorkspace(toolName, args, env, identity);
+  // The soul.* tools in SOUL_LOCAL (tools.js) are handled inside the relay and never
+  // forwarded to soul-svc: soul-svc has no such tools (contracts/soul-mcp/tools.json).
+  //  - soul.walkthrough: the relay seals the artifact into the task turn chain, then stores
+  //    it in the local soul-svc through soul_memory_write (handleWalkthrough).
+  //  - soul.plan_post, soul.plan_revise: the plan is sealed into the relay's own chain.
+  //    Comment and Proceed are not harness tools.
+  //  - soul.workspace_*: the workspace lifecycle is sealed into the relay's own chain.
+  // A name in SOUL_LOCAL without a local handler fails closed; it is never forwarded.
+  if (SOUL_LOCAL.includes(toolName)) {
+    if (toolName === "soul.walkthrough") return await handleWalkthrough(args, env, deps, identity, harness);
+    if (toolName === "soul.plan_post" || toolName === "soul.plan_revise") {
+      return await handlePlan(toolName, args, env, identity);
+    }
+    if (toolName.startsWith("soul.workspace_")) return await handleWorkspace(toolName, args, env, identity);
+    throw new Error(`no local handler for ${toolName}`);
   }
   if (toolName.startsWith("soul.")) {
     return await callSoulBackend(toolName, args, env, deps, identity, harness);
@@ -556,19 +588,36 @@ async function dispatchTool(toolName, args, env, deps, identity, harness) {
   throw new Error(`no dispatcher for ${toolName}`);
 }
 
+// The soul-svc contract (pinned in contracts/soul-mcp/tools.json from soul-svc mcp_server.py):
+//  - tool names are soul_session_init, soul_memory_search and so on; soulCallParams maps each
+//    forwarded relay tool to one of them explicitly.
+//  - the MCP server is mounted at /mcp/sse with the SSE transport, and only when soul-svc runs
+//    with SOUL_MCP_EXPECTED_AGENT_ID set. One soul-svc instance serves exactly ONE agent: the
+//    relay's bearer must resolve to that agent or soul-svc refuses every call. The relay does
+//    not send entity_id or employee_id: soul-svc does not read them, and identity is fixed by
+//    the instance, not by an argument.
 async function callSoulBackend(toolName, args, env, deps, identity, harness) {
   const cfg = harness.soul;
   if (!cfg) throw new Error("soul backend not configured");
-  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  return soulCall(cfg, env, soulCallParams(toolName, args), deps.fetcher);
+}
+
+/** One soul-svc tools/call with the relay credential, over the configured transport. */
+async function soulCall(cfg, env, params, fetcher) {
+  const auth = {};
   const key = env[cfg.secret];
-  if (key) headers.authorization = `Bearer ${key}`;
+  if (key) auth.authorization = `Bearer ${key}`;
+  const msg = cfg.transport === "sse"
+    ? await soulSseCall(cfg, auth, params, fetcher)
+    : await soulHttpCall(cfg, auth, params, fetcher);
+  return soulResult(msg);
+}
 
-  // Map the relay tool to the soul-svc MCP tool.
-  const soulTool = toolName.replace("soul.", "");
-  const soulArgs = { ...args, entity_id: identity.entityId, employee_id: identity.employeeId };
-
-  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: soulTool, arguments: soulArgs } };
-  const resp = await deps.fetcher(cfg.url, {
+/** MCP over a single JSON-RPC POST (streamable HTTP): the reply is JSON or one SSE data line. */
+async function soulHttpCall(cfg, auth, params, fetcher) {
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...auth };
+  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params };
+  const resp = await fetcher(cfg.url, {
     method: "POST",
     headers,
     body: JSON.stringify(rpc),
@@ -586,6 +635,105 @@ async function callSoulBackend(toolName, args, env, deps, identity, harness) {
       }
     }
   }
+  return msg;
+}
+
+/**
+ * Parse a text/event-stream body into events. Yields { event, data } per blank-line-terminated
+ * block; `event` defaults to "message" and multi-line data is joined with "\n".
+ * @param {ReadableStream<Uint8Array>} body
+ */
+export async function* sseEvents(body) {
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buf += dec.decode(value, { stream: true });
+      // Hold a trailing CR: it may be the first half of a CRLF split across chunks.
+      const hold = buf.endsWith("\r") ? 1 : 0;
+      const norm = buf.slice(0, buf.length - hold).replace(/\r\n?/g, "\n");
+      const blocks = norm.split("\n\n");
+      buf = blocks.pop() + buf.slice(buf.length - hold);
+      for (const block of blocks) {
+        let event = "message";
+        const data = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        }
+        if (data.length) yield { event, data: data.join("\n") };
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+/**
+ * MCP over the SSE transport, which is what soul-svc mounts (mcp.server.sse.SseServerTransport):
+ * open the event stream with GET, read the `endpoint` event, POST initialize, wait for its
+ * answer on the stream, POST notifications/initialized, POST tools/call and wait for its answer.
+ * The endpoint must be on the same origin as the configured url, so the relay's bearer never
+ * goes to a host the configuration did not name. Any failure throws (fails closed).
+ */
+async function soulSseCall(cfg, auth, params, fetcher) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), cfg.timeoutMs);
+  const aborted = new Promise((_, reject) => ctl.signal.addEventListener("abort", () => reject(new Error("soul MCP timed out"))));
+  aborted.catch(() => {});
+  let events;
+  try {
+    const stream = await Promise.race([
+      fetcher(cfg.url, { method: "GET", headers: { accept: "text/event-stream", ...auth }, signal: ctl.signal }),
+      aborted
+    ]);
+    if (!stream.ok || !stream.body) throw new Error(`soul MCP stream refused: HTTP ${stream.status}`);
+    events = sseEvents(stream.body);
+    const next = () => Promise.race([events.next(), aborted]);
+
+    const first = await next();
+    if (first.done || first.value.event !== "endpoint") throw new Error("soul MCP stream sent no endpoint");
+    const endpoint = new URL(first.value.data, cfg.url);
+    if (endpoint.origin !== new URL(cfg.url).origin) throw new Error("soul MCP endpoint is on another origin");
+
+    const post = async (message) => {
+      const r = await fetcher(endpoint.href, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...auth },
+        body: JSON.stringify(message),
+        signal: ctl.signal
+      });
+      if (!r.ok) throw new Error(`soul MCP message refused: HTTP ${r.status}`);
+    };
+    const answer = async (id) => {
+      for (;;) {
+        const n = await next();
+        if (n.done) throw new Error("soul MCP stream closed before the answer");
+        if (n.value.event !== "message") continue;
+        let m;
+        try { m = JSON.parse(n.value.data); } catch { continue; }
+        if (m && m.id === id) return m;
+      }
+    };
+
+    await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: SERVER_INFO } });
+    const init = await answer(1);
+    if (init.error) throw new Error(init.error.message ?? "soul MCP initialize failed");
+    await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params });
+    return await answer(2);
+  } finally {
+    clearTimeout(timer);
+    ctl.abort();
+    // Not awaited: a read still pending on a stalled stream must not hold the call open.
+    if (events) events.return(undefined).catch(() => {});
+  }
+}
+
+function soulResult(msg) {
   if (!msg || msg.error)
     throw new Error(msg?.error?.message ?? "soul backend error");
 
