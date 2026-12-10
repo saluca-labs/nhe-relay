@@ -154,6 +154,17 @@ describe("T1.16 lock finding 2: the stale-lock takeover is atomic", () => {
     expect(readFileSync(path + ".lock", "utf8")).toBe(other);
   });
 
+  it("race: another owner's token replaces ours right after our O_EXCL create; we do not take the journal", async () => {
+    const path = journalPath();
+    const other = siblingToken();
+    const lim = new LocalLimiter({ journalPath: path, afterLockWrite: (lp) => writeFileSync(lp, other) });
+    expect(lim.onceRefusal).toBe("run_once_store_locked");
+    expect(lim.lockPath).toBe(null);
+    expect(await redeem(lim)).toEqual({ ok: false, reason: "approval_run_once_store_locked" });
+    lim.close();
+    expect(readFileSync(path + ".lock", "utf8")).toBe(other);
+  });
+
   it("close() never removes a lock that another owner holds by then", () => {
     const path = journalPath();
     const lim = durableLimiter(path);

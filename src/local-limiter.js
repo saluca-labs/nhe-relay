@@ -73,11 +73,12 @@ function readLock(lockPath) {
  */
 export class LocalLimiter {
     /**
-     * @param {{journalPath?: string, leaseMs?: number, beforeTakeover?: (lockPath: string) => void}} [opts]
+     * @param {{journalPath?: string, leaseMs?: number, beforeTakeover?: (lockPath: string) => void, afterLockWrite?: (lockPath: string) => void}} [opts]
      *   journalPath: file that makes approval_once counters durable and single-owner. Without
      *   it, approval_once rules are refused. leaseMs: lock lease (default LOCK_LEASE_MS).
      *   beforeTakeover: test hook, called after a lock is judged stale and before it is taken
-     *   over (lets a test put a racer in that window).
+     *   over (lets a test put a racer in that window). afterLockWrite: test hook, called after
+     *   our token is written to a freshly created lock and before ownership is re-checked.
      */
     constructor(opts = {}) {
         this.counts = new Map();
@@ -86,6 +87,7 @@ export class LocalLimiter {
         this.journalPath = typeof opts.journalPath === "string" && opts.journalPath ? opts.journalPath : null;
         this.leaseMs = Number.isSafeInteger(opts.leaseMs) && opts.leaseMs > 0 ? opts.leaseMs : LOCK_LEASE_MS;
         this.beforeTakeover = typeof opts.beforeTakeover === "function" ? opts.beforeTakeover : null;
+        this.afterLockWrite = typeof opts.afterLockWrite === "function" ? opts.afterLockWrite : null;
         this.token = ownerToken();
         this.closed = false;
         this.timer = null;
@@ -145,6 +147,7 @@ export class LocalLimiter {
             } finally {
                 closeSync(fd);
             }
+            if (this.afterLockWrite) this.afterLockWrite(lockPath);
             // Re-check after O_EXCL: the lock must still hold our token (a racer cannot have
             // moved it away and put its own in).
             if (!this.ownsLock()) return "run_once_store_locked";
