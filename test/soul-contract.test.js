@@ -15,6 +15,8 @@ import { loadHarnessConfig, HarnessConfigError } from "../src/harness/config.js"
 import { issueToken } from "../src/harness/login.js";
 import { TOOLS, SOUL_FORWARD, SOUL_LOCAL, soulCallParams } from "../src/harness/tools.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
+import { loadConfig } from "../src/config.js";
+import example from "../examples/configs/harness-mode.js";
 
 const FIXTURE = JSON.parse(readFileSync(new URL("../contracts/soul-mcp/tools.json", import.meta.url), "utf8"));
 const SOUL_TOOLS = new Map(FIXTURE.tools.map((t) => [t.name, t]));
@@ -255,13 +257,12 @@ describe("soul backend config", () => {
 });
 
 describe("example harness config", () => {
-  const raw = readFileSync(new URL("../examples/configs/harness-mode.js", import.meta.url), "utf8");
-  const example = JSON.parse(raw.split("\n").filter((l) => !l.startsWith("//")).join("\n"));
-
+  // Imported as the module it is and loaded by the relay's own config loader: no text parsing.
   it("points soul at the path and transport soul-svc mounts", () => {
-    const u = new URL(example.harness.soul.url);
+    const loaded = loadConfig(example);
+    const u = new URL(loaded.harness.soul.url);
     expect(u.pathname).toBe(FIXTURE.mount.path);
-    expect(example.harness.soul.transport).toBe(FIXTURE.mount.transport);
+    expect(loaded.harness.soul.transport).toBe(FIXTURE.mount.transport);
     expect(loadHarnessConfig(example.harness).soul.transport).toBe("sse");
   });
 

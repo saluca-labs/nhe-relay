@@ -50,11 +50,18 @@ async function readCapped(request, cap) {
     const buf = new Uint8Array(await request.arrayBuffer());
     return buf.length > cap ? null : buf;
 }
-export default {
+/**
+ * The Worker entry for one config. The deployed Worker is createWorker() over relay.config.js;
+ * tests build one over another config (an example file) and drive it through fetch, so the
+ * wiring is checked by running it, not by reading this file as text.
+ * @param {unknown} [raw] the config object; defaults to relay.config.js
+ */
+export function createWorker(raw = configJson) {
+    return {
     async fetch(request, env) {
         const url = new URL(request.url);
         const origin = request.headers.get("origin");
-        const { config, error } = currentConfig();
+        const { config, error } = currentConfig(raw);
         const cors = config ? config.cors : null;
         if (origin !== null && (!cors || !originAllowed(origin, cors))) {
             log({ evt: "cors_refused" });
@@ -162,4 +169,6 @@ export default {
         }
         return json(404, { fallback: true, reason: "not_found" }, origin, cors);
     },
-};
+    };
+}
+export default createWorker();

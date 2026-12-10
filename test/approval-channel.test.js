@@ -576,12 +576,8 @@ describe("T1.16 ADP-6: an approval runs the call once (rework gap 1: no replay i
       expect(rule.limit).toBe(1);
     }
   });
-
-  it("wiring: the Worker entry gives /mcp the limiter take, so run once holds across isolates", () => {
-    const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-    const mcp = src.slice(src.indexOf("await handleMcp("), src.indexOf("await handleMcp(") + 600);
-    expect(mcp).toContain("take: deps.take");
-  });
+  // The Worker entry's wiring (it hands /mcp the limiter take) is run, not read, in
+  // test/worker-entry.test.js.
 });
 
 describe("T1.16 end to end against the approval channel fixture (rework gap 2: new id on retry, proven)", () => {
