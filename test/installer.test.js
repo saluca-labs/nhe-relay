@@ -14,7 +14,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { buildInstaller, collectModules } from "../tools/build-installer.mjs";
+import { buildInstaller, collectModules, main as buildMain } from "../tools/build-installer.mjs";
 import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -260,6 +260,59 @@ describe("verify-installer: refusals, each naming the file", () => {
         writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
         const r = await refusedNaming(dir, "file.");
         assert.ok(r.problems.some((p) => /unsafe/.test(p.reason)), JSON.stringify(r.problems));
+    });
+});
+
+describe("build-installer and verify-installer: CLI exit codes and provenance", () => {
+    it("build CLI with --key and --out: exit 0, BUILT line, the artefact verifies", async () => {
+        const keyPath = join(work, "build-cli.key.pem");
+        writeFileSync(keyPath, K.priv);
+        const out = join(work, "build-cli-out");
+        const lines = [];
+        const code = await buildMain(["--key", keyPath, "--out", out], (l) => lines.push(l));
+        assert.equal(code, 0, lines.join("\n"));
+        assert.match(lines.join("\n"), /^BUILT nhe-relay /m);
+        assert.equal(existsSync(join(out, "manifest.json")), true);
+        assert.equal((await verifyInstaller(out, loadPublicKey(K.pub))).ok, true);
+    });
+
+    it("build CLI: an unknown argument is a usage refusal, exit 2, nothing written", async () => {
+        const out = join(work, "build-cli-unknown");
+        const lines = [];
+        const code = await buildMain(["--bogus", "--out", out], (l) => lines.push(l));
+        assert.equal(code, 2, lines.join("\n"));
+        assert.match(lines.join("\n"), /unknown argument --bogus/);
+        assert.equal(existsSync(out), false);
+    });
+
+    it("build CLI: a build that fails exits 1, not 0", async () => {
+        const keyPath = join(work, "build-cli-exists.key.pem");
+        writeFileSync(keyPath, K.priv);
+        const out = join(work, "build-cli-exists");
+        mkdirSync(out);
+        const lines = [];
+        const code = await buildMain(["--key", keyPath, "--out", out], (l) => lines.push(l));
+        assert.equal(code, 1, lines.join("\n"));
+        assert.match(lines.join("\n"), /^FAILED: output already exists/m);
+    });
+
+    it("manifest source_commit is the repository HEAD the artefact was built from", async () => {
+        const dir = await fresh();
+        const m = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+        const g = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+        const head = g.status === 0 ? g.stdout.trim() : null;
+        assert.equal(m.source_commit, head);
+        if (head !== null) assert.match(m.source_commit, /^[0-9a-f]{40,64}$/);
+    });
+
+    it("verify CLI: an unknown flag or a second directory is a usage refusal, exit 2", async () => {
+        const dir = await fresh();
+        for (const extra of [["--bogus"], [dir]]) {
+            const c = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath, ...extra], { encoding: "utf8" });
+            assert.equal(c.status, 2, c.stdout);
+            assert.match(c.stdout, /^usage: unknown argument /m);
+            assert.doesNotMatch(c.stdout, /^OK /m);
+        }
     });
 });
 

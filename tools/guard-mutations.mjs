@@ -3,8 +3,7 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs [name-filter]   (exit 1 if any mutant survives or cannot
-// be applied, or if the filter matches no mutant)
+// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -113,6 +112,10 @@ const MUTANTS = [
   { name: "installer I30: an empty or flag-like value is taken as the value", file: "tools/verify-installer.mjs", from: 'if (typeof v !== "string" || v.trim() === "" || v.startsWith("--")) return null;', to: 'if (typeof v !== "string") return null;' },
   { name: "installer I31: an unreadable revoked-keys list is skipped", file: "tools/verify-installer.mjs", from: "log(`REFUSED (revocation list): revoked-keys list cannot be read: ${revokedKeysPath} (${e.code ?? e.message})`);\n            return 1;", to: 'opts.revocationList = "";' },
   { name: "installer I32: a non-numeric version segment is read as 0", file: "tools/verify-installer.mjs", from: "if (!pa.every((s) => DIGITS.test(s)) || !pb.every((s) => DIGITS.test(s))) throw new Error(`invalid version: ${a} or ${b}`);", to: "" },
+  { name: "installer I33: source_commit not recorded as the git HEAD", file: "tools/build-installer.mjs", from: 'return execFileSync("git", ["rev-parse", "HEAD"]', to: 'return !execFileSync("git", ["rev-parse", "HEAD"]' },
+  { name: "installer I34: build CLI misreads --key", file: "tools/build-installer.mjs", from: 'if (a === "--key") keyPath = args.shift() ?? null;', to: 'if (a !== "--key") keyPath = args.shift() ?? null;' },
+  { name: "installer I35: build CLI success not exit 0", file: "tools/build-installer.mjs", from: "log(`BUILT ${manifest.name} ${manifest.version} at ${target}: ${manifest.files.length} files, signed by key ${manifest.key_id}`);\n        return 0;", to: "log(`BUILT ${manifest.name} ${manifest.version} at ${target}: ${manifest.files.length} files, signed by key ${manifest.key_id}`);\n        return 1;" },
+  { name: "installer I36: verify CLI unknown argument not exit 2", file: "tools/verify-installer.mjs", from: "log(`usage: unknown argument ${a}`);\n            return 2;", to: "log(`usage: unknown argument ${a}`);\n            return 1;" },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
@@ -122,16 +125,8 @@ function pattern(from) {
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
-// Optional argument: run only the mutants whose name contains it (e.g. "installer I2").
-const only = process.argv[2];
-const RUN = only ? MUTANTS.filter((m) => m.name.includes(only)) : MUTANTS;
-if (RUN.length === 0) {
-  console.log(`CANNOT TELL  no mutant name contains ${JSON.stringify(only)}`);
-  process.exit(1);
-}
-
 let bad = 0;
-for (const m of RUN) {
+for (const m of MUTANTS) {
   const orig = readFileSync(m.file, "utf8");
   const re = pattern(m.from);
   if (!re.test(orig)) {
@@ -154,5 +149,5 @@ for (const m of RUN) {
     writeFileSync(m.file, orig);
   }
 }
-console.log(bad === 0 ? `all ${RUN.length} mutants killed` : `${bad} mutant(s) not killed`);
+console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
 process.exit(bad === 0 ? 0 : 1);

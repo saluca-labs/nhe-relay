@@ -131,8 +131,8 @@ openssl pkey -in release.key.pem -pubout -out release.pub.pem
 
 ## Tests and planted faults
 
-`test/installer.test.js` (39 tests, run by `node --test`). Each guard below was removed in turn
-(tools/guard-mutations.mjs, entries `installer I1` to `I28`) and the named tests went red, then
+`test/installer.test.js` (54 tests, run by `node --test`). Each guard below was removed in turn
+(tools/guard-mutations.mjs, entries `installer I1` to `I36`) and the named tests went red, then
 green again with the guard restored:
 
 | Fault | Red test(s) |
@@ -169,6 +169,10 @@ green again with the guard restored:
 | I30 an empty or flag-like value is taken as the value | `--installed-version` and `--revoked-keys` empty string; `--installed-version` followed by another flag; blank version |
 | I31 an unreadable revoked-keys list is skipped | `--revoked-keys` unreadable (no such file, or a directory) |
 | I32 a non-numeric version segment is read as 0 | `--installed-version` unreadable (not a version); compareVersions: ordering |
+| I33 source_commit not recorded as the git HEAD | manifest source_commit is the repository HEAD the artefact was built from |
+| I34 build CLI misreads `--key` | build CLI with --key and --out: exit 0; unknown argument: exit 2; a failing build exits 1 |
+| I35 build CLI success not exit 0 | build CLI with --key and --out: exit 0, BUILT line, the artefact verifies |
+| I36 verify CLI unknown argument not exit 2 | verify CLI: an unknown flag or a second directory is a usage refusal, exit 2 |
 
 The junction test found a real gap during the work: on Windows, `lstat` and `readlink` do not
 report a directory junction as a link, so the first verifier walked into it. The walk now counts
@@ -247,12 +251,30 @@ compareVersions on `""` and `1..2`), because the old CLI skipped the check and e
 the fix: 49 of 49 pass, the full `node --test` 562 of 562, and installer mutants I1-I32 are all
 killed (I29: 5 tests red, I30: 4, I31: 1, I32: 2).
 
+## Evidence: mutation gate survivors closed (2026-12-10)
+
+The runner's mutation gate (C5) on 76e134e left survivors: build-installer.mjs `sourceCommit`
+return (negated), the `--key` comparison, and the CLI success `return 0` (negated);
+verify-installer.mjs the unknown-argument `return 2` (off by one); and every site in the name
+filter added to tools/guard-mutations.mjs, which no test exercised. The filter is removed again
+(as in T3.05), so that file now differs from main only by the installer mutant entries. Five new
+tests close the rest; each was shown red with the fault planted, then green with it reverted:
+
+```
+build-installer.mjs:98  return !execFileSync(...)   -> red: manifest source_commit is the repository HEAD
+build-installer.mjs:172 a !== "--key"               -> red: the three build CLI tests
+build-installer.mjs:189 return !0                   -> red: build CLI with --key and --out: exit 0
+verify-installer.mjs:296 return 3 (and return 1)    -> red: verify CLI: an unknown flag or a second directory, exit 2
+```
+
+With the faults reverted: `node --test test/installer.test.js` 54 of 54, the full `node --test`
+567 of 567, and the guard runner on I33-I36 against the full suite: all four killed.
+
 ## How to re-check
 
 ```bash
-node --test test/installer.test.js        # 49 pass
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I32 included
-node tools/guard-mutations.mjs "installer I3"   # a subset by name: I3, I30-I32
+node --test test/installer.test.js        # 54 pass
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I36 included
 git worktree add ../relay-342290f 342290f # then build there with your own throwaway key:
 node tools/build-installer.mjs --key <your.key.pem> --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem>
