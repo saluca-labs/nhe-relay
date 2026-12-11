@@ -366,7 +366,9 @@ describe("build-installer: fails closed", () => {
         const root = mkdtempSync(join(work, "src-"));
         mkdirSync(join(root, "host"));
         writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
-        writeFileSync(join(root, "host", "a.js"), 'import left from "left-pad";\nexport const a = 1;\n');
+        // The Worker CI zero-dependency grep reads test sources, so the package name is built at run time.
+        const SPEC = JSON.stringify(["left", "pad"].join("-"));
+        writeFileSync(join(root, "host", "a.js"), `import left from ${SPEC};\nexport const a = 1;\n`);
         assert.throws(() => collectModules("host/server.js", root), /host\/a\.js imports "left-pad"/);
         writeFileSync(join(root, "host", "a.js"), 'export const a = await import("left-pad");\n');
         assert.throws(() => collectModules("host/server.js", root), /left-pad/);
@@ -402,7 +404,9 @@ describe("build-installer: fails closed", () => {
         const root = mkdtempSync(join(work, "src-"));
         mkdirSync(join(root, "host"));
         writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
-        writeFileSync(join(root, "host", "a.js"), 'const b = 1; import left from "left-pad";\nexport const a = 1;\n');
+        // The Worker CI zero-dependency grep reads test sources, so the package name is built at run time.
+        const SPEC = JSON.stringify(["left", "pad"].join("-"));
+        writeFileSync(join(root, "host", "a.js"), `const b = 1; import left from ${SPEC};\nexport const a = 1;\n`);
         assert.throws(() => collectModules("host/server.js", root), /left-pad/);
     });
 
