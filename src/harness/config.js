@@ -96,6 +96,31 @@ function validateTiresias(raw) {
 }
 
 /**
+ * The approval block speaks tiresias.enterprise.approval/v1: `url` is the POST
+ * /cp/enterprise/approval endpoint, `secret` names the env var holding the relay credential
+ * (same tzr_... credential as the decision endpoint), `signing_key` names the env var holding
+ * the shared HMAC key the approval channel uses to sign decisions and the relay uses to verify
+ * them, `agent` is the registry agent slug, and `site` is this relay site when its credential
+ * is bound to one. url, secret, signing_key and agent are all required.
+ *
+ * The config holds only the NAME of the signing-key env var, never its value, so the key's
+ * strength (at least 32 characters, at least 10 distinct ones) is enforced where the value is
+ * read: verifyApproval in approval-channel.js refuses every approval under a weak key
+ * ("approval_signing_key_weak"), and nothing runs.
+ */
+function validateApproval(raw) {
+  const where = "harness.approval";
+  const o = obj(raw, where);
+  const base = validateBackend(o, where, ["url", "secret", "timeout_ms", "agent", "signing_key", "site"]);
+  if (/ADMIN/i.test(base.secret))
+    fail(`${where}.secret`, "names an admin-key variable; the relay holds only its relay credential (tzr_...)");
+  const signingKey = str(o.signing_key, `${where}.signing_key`, SECRET_RE);
+  const agent = str(o.agent, `${where}.agent`, SLUG_RE);
+  const site = o.site === undefined ? null : str(o.site, `${where}.site`, SLUG_RE);
+  return { ...base, signingKey, agent, site };
+}
+
+/**
  * The soul block points at one soul-svc MCP server. soul-svc mounts it at /mcp/sse with the SSE
  * transport, and only when it runs with SOUL_MCP_EXPECTED_AGENT_ID set: one soul-svc instance
  * serves one agent, and `secret` must name a bearer that resolves to that agent. `transport` is
@@ -124,7 +149,7 @@ function validateSoul(raw) {
 export function loadHarnessConfig(raw) {
   if (raw === undefined) return null;
   const o = obj(raw, "harness");
-  only(o, ["enabled", "token_ttl_sec", "employees", "soul", "knowledge", "tiresias"], "harness");
+  only(o, ["enabled", "token_ttl_sec", "employees", "soul", "knowledge", "tiresias", "approval"], "harness");
 
   const enabled = o.enabled === undefined ? false : o.enabled;
   if (typeof enabled !== "boolean")
@@ -146,14 +171,17 @@ export function loadHarnessConfig(raw) {
   const soul = o.soul !== undefined ? validateSoul(o.soul) : null;
   const knowledge = o.knowledge !== undefined ? validateBackend(o.knowledge, "harness.knowledge", ["url", "secret", "timeout_ms", "k"]) : null;
   const tiresias = o.tiresias !== undefined ? validateTiresias(o.tiresias) : null;
+  const approval = o.approval !== undefined ? validateApproval(o.approval) : null;
 
   if (enabled && !soul)
     fail("harness.soul", "required when harness is enabled");
   // Fail closed (T2.11): a harness with no Tiresias is a harness with no policy. Cannot tell is a refusal.
   if (enabled && !tiresias)
     fail("harness.tiresias", "required when harness is enabled: the relay refuses to run without a Tiresias decision endpoint");
+  if (enabled && !approval)
+    fail("harness.approval", "required when harness is enabled: a supervised call needs an approval channel to create a proposal at");
 
-  return { enabled, tokenTtlSec, employees, soul, knowledge, tiresias };
+  return { enabled, tokenTtlSec, employees, soul, knowledge, tiresias, approval };
 }
 
 /** Look up an employee by id. Returns undefined if not found. */

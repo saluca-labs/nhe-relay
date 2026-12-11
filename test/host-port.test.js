@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from "./expect.js";
 import { resolvePort, createServer } from "../host/server.js";
-import { LocalLimiter } from "../src/local-limiter.js";
+import { LocalLimiter } from "../host/local-limiter.js";
 import { env as testEnv } from "./helpers.js";
 
 describe("resolvePort", () => {

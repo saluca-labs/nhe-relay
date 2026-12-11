@@ -314,7 +314,8 @@ async function mcpRig({ soulUrl = LOCAL_SOUL, soulRefuses = false } = {}) {
     token_ttl_sec: 3600,
     employees: [{ id: EMPLOYEE, entity_id: ENTITY, credential: "EMP_001_KEY", grants: ["soul.*"] }],
     soul: { url: soulUrl, secret: "SOUL_KEY", timeout_ms: 2000 },
-    tiresias: { url: TIRESIAS, secret: "TIRESIAS_KEY", agent: "acme", timeout_ms: 1000 }
+    tiresias: { url: TIRESIAS, secret: "TIRESIAS_KEY", agent: "acme", timeout_ms: 1000 },
+    approval: { url: "https://tiresias.test/cp/enterprise/approval", secret: "TIRESIAS_KEY", signing_key: "APPROVAL_SIGNING_KEY", agent: "acme", timeout_ms: 1000 }
   });
   const env = { RELAY_ENABLED: "yes", RELAY_HMAC_KEY: HMAC, EMP_001_KEY: "emp-secret-001", SOUL_KEY: "soul-secret", TIRESIAS_KEY: TEST_RELAY_CREDENTIAL };
   const { token } = await login.issueToken(HMAC, { employeeId: EMPLOYEE, entityId: ENTITY, ttlSec: 3600, now: 1_700_000_000_000 });

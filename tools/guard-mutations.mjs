@@ -3,12 +3,14 @@
 
 // Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
 // one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Usage: node tools/guard-mutations.mjs [--only <text>]   (exit 1 if any mutant survives or cannot be applied)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const MUTANTS = [
+export const MUTANTS = [
   { name: "kill switch removed", file: "src/relay.js", from: 'if (env.RELAY_ENABLED !== "yes") return "kill_switch";', to: "" },
   { name: "receipt check removed", file: "src/relay.js", from: 'if (!valid) return keep("chain_receipt", 400);', to: "" },
   { name: "injection screen removed", file: "src/relay.js", from: 'if (screenInjection(req.player_text) || containsUrl(req.player_text)) return keep("screened");', to: "" },
@@ -46,7 +48,7 @@ const MUTANTS = [
   { name: "workspace W3: reuseLeftover accepts unpushed_commits > 0", file: "src/harness/workspace.js", from: 'if (opts.unpushed_commits > 0)\n    throw new WorkspaceError("workspace has " + opts.unpushed_commits + " unpushed commits");', to: "" },
   { name: "workspace W4: reuseLeftover accepts uncommitted_changes === true", file: "src/harness/workspace.js", from: 'if (opts.uncommitted_changes !== false)\n    throw new WorkspaceError("workspace has uncommitted changes");', to: "" },
   { name: "workspace W5: reuseLeftover accepts undefined unpushed_commits", file: "src/harness/workspace.js", from: 'if (typeof opts.unpushed_commits !== "number" || !Number.isSafeInteger(opts.unpushed_commits) || opts.unpushed_commits < 0)\n    throw new WorkspaceError("unpushed_commits must be a non-negative integer");', to: "" },
-  { name: "workspace W6: reuseLeftover accepts wrong entity_id", file: "src/harness/workspace.js", from: 'if (plan.entity_id !== opts.entity_id)\n    throw new WorkspaceError("workspace belongs to another entity");', to: "" },
+  { name: "workspace W6: reuseLeftover accepts wrong entity_id", file: "src/harness/workspace.js", from: '// b. Provably the task own: entity_id matches.\n  if (plan.entity_id !== opts.entity_id)\n    throw new WorkspaceError("workspace belongs to another entity");', to: "// b. Provably the task own: entity_id matches." },
   { name: "workspace W7: reuseLeftover accepts a cleaned workspace", file: "src/harness/workspace.js", from: 'if (plan.status !== STATUS_ACTIVE)\n    throw new WorkspaceError("workspace is not active: already cleaned");', to: "" },
   { name: "workspace driver D1: uncommitted changes ignored", file: "host/workspace-driver.js", from: 'if (facts.uncommitted) throw new WorkspaceRefusal("uncommitted_changes");', to: "" },
   { name: "workspace driver D2: unpushed commits ignored", file: "host/workspace-driver.js", from: 'if (facts.unpushed > 0) throw new WorkspaceRefusal("unpushed_commits", String(facts.unpushed));', to: "" },
@@ -60,7 +62,7 @@ const MUTANTS = [
   { name: "decision v2: credential sent as X-Admin-Key", file: "src/harness/tiresias-decision.js", from: 'authorization: `Bearer ${credential}`', to: '"X-Admin-Key": credential' },
   { name: "decision v2: a refusal status proceeds", file: "src/harness/tiresias-decision.js", from: 'if (resp.status !== 200) return { action: "refuse", reason: "tiresias_error" };', to: 'if (resp.status !== 200) return { action: "proceed", reason: "tiresias_error" };' },
   { name: "decision v2: a v1 answer accepted", file: "src/harness/tiresias-decision.js", from: 'if (body.contract !== CONTRACT) return { action: "refuse", reason: "tiresias_contract_mismatch" };', to: "" },
-  { name: "decision v2: admin-key secret name accepted", file: "src/harness/config.js", from: "if (/ADMIN/i.test(base.secret))", to: "if (false)" },
+  { name: "decision v2: admin-key secret name accepted", file: "src/harness/config.js", from: "if (/ADMIN/i.test(base.secret))\n    fail(`${where}.secret`, \"names an admin-key variable; the relay holds only its relay credential (tzr_...), never the Tiresias admin key\");", to: "" },
   { name: "anthropic refusal becomes a reply", file: "src/providers/llm/anthropic.js", from: 'if (msg?.stop_reason === "refusal") throw new ProviderError("refused", msg.stop_details?.category ?? "");', to: "" },
   { name: "resolvePort defaults an unset port instead of refusing", file: "host/server.js", from: 'throw new Error("NHE_RELAY_PORT (or PORT) must be set to a port number");', to: "return 8787;" },
   { name: "resolvePort lets PORT win over NHE_RELAY_PORT", file: "host/server.js", from: "const raw = processEnv.NHE_RELAY_PORT ?? processEnv.PORT;", to: "const raw = processEnv.PORT ?? processEnv.NHE_RELAY_PORT;" },
@@ -88,38 +90,107 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  { name: "T1.16 A1: supervised call proceeds without approval", file: "src/harness/mcp-server.js", from: 'if (supervised) {', to: 'if (false) {' },
+  { name: "T1.16 A2: approval tool binding removed", file: "src/harness/approval-channel.js", from: 'if (typeof apTool !== "object" || apTool === null || apTool.name !== toolName)', to: 'if (false)' },
+  { name: "T1.16 A3: approval args binding removed", file: "src/harness/approval-channel.js", from: 'if (apArgsCanon !== callArgsCanon)', to: 'if (false)' },
+  { name: "T1.16 A4: approval signature check removed", file: "src/harness/approval-channel.js", from: 'const valid = await hmacVerify(signingKey, msg, sig);', to: 'const valid = true;' },
+  { name: "T1.16 A5: deny treated as approve", file: "src/harness/approval-channel.js", from: 'if (decision !== "approve")\n    return { ok: false, reason: "approval_denied" };', to: '' },
+  { name: "T1.16 A6: expiry check removed", file: "src/harness/approval-channel.js", from: 'if (ts < nowSec - APPROVAL_TTL_SEC)\n    return { ok: false, reason: "approval_expired" };', to: '' },
+  { name: "T1.16 A7: unreachable approval channel proceeds", file: "src/harness/approval-channel.js", from: 'return { ok: false, reason: "approval_channel_unreachable" };', to: 'return { ok: true, approval_id: "apr_deadbeefdeadbeef", reason: "supervised" };' },
+  { name: "T1.16 A8: approval entity binding removed", file: "src/harness/approval-channel.js", from: 'if (approval.entity_id !== identity.entityId)\n    return { ok: false, reason: "approval_entity_mismatch" };', to: '' },
+  { name: "T1.16 A9: approval not redeemed (replay inside the TTL runs again)", file: "src/harness/mcp-server.js", from: "const redeemed = await redeemApproval(deps, callerApproval);", to: "const redeemed = { ok: true };" },
+  { name: "T1.16 A10: a verified deny does not burn its approval id", file: "src/harness/mcp-server.js", from: "const burned = await redeemApproval(deps, callerApproval);", to: "const burned = { ok: true };" },
+  { name: "T1.16 A11: no run-once counter store proceeds", file: "src/harness/approval-channel.js", from: 'if (typeof deps?.take !== "function")\n    return { ok: false, reason: "approval_run_once_unavailable" };', to: 'if (typeof deps?.take !== "function")\n    return { ok: true };' },
+  { name: "T1.16 A12: run-once counter store unreachable proceeds", file: "src/harness/approval-channel.js", from: '} catch {\n    return { ok: false, reason: "approval_run_once_unavailable" };\n  }\n  if (taken', to: '} catch {\n    return { ok: true };\n  }\n  if (taken' },
+  { name: "T1.16 A13: run-once window may split the approval validity span", file: "src/harness/approval-channel.js", from: "if (Math.floor(lo / w) === Math.floor(hi / w))", to: "if (true)" },
+  { name: "T1.16 A14: fixed proposal nonce (a retry folds into the old approval id)", file: "src/harness/approval-channel.js", from: "proposal_nonce: proposalNonce()", to: 'proposal_nonce: "0".repeat(32)' },
+  { name: "T1.16 A15: Worker entry does not give /mcp the run-once store", file: "src/index.js", from: "take: deps.take,", to: "" },
+  { name: "T1.16 A16: signed _approval token left in the forwarded arguments", file: "src/harness/mcp-server.js", from: "delete args._approval;", to: "" },
+  { name: "T1.16 A17: relay signed-message format drifts from the golden contract", file: "src/harness/approval-channel.js", from: "kind: APPROVAL_KIND,", to: 'kind: "nhe-relay/approval2",' },
+  { name: "T1.16 R1: acting employee binding check removed", file: "src/harness/approval-channel.js", from: 'if (typeof identity.employeeId !== "string" || identity.employeeId.length === 0 || approval.acting_as !== identity.employeeId)', to: "if (false)" },
+  { name: "T1.16 R2: acting_as left out of the signed message", file: "src/harness/approval-channel.js", from: "acting_as: actingAs,", to: "" },
+  { name: "T1.16 R3: in-memory limiter allowed to redeem approvals", file: "host/local-limiter.js", from: 'this.onceRefusal = this.journalPath ? null : "run_once_not_durable";', to: "this.onceRefusal = null;" },
+  { name: "T1.16 R4: redemption not written to the journal", file: "host/local-limiter.js", from: "this.appendJournal(entries);", to: "" },
+  { name: "T1.16 R5: journal not read back at start", file: "host/local-limiter.js", from: "this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));", to: "" },
+  { name: "T1.16 R6: a second limiter in this process takes a held journal", file: "host/local-limiter.js", from: 'if (heldHere.has(lockPath)) return "run_once_store_locked";', to: "" },
+  { name: "T1.16 R7: a lock held by another live process is taken over", file: "host/local-limiter.js", from: 'if (!(age > this.leaseMs)) return "run_once_store_locked";', to: "" },
+  { name: "T1.16 R13: a lock naming our own pid counts as stale (two containers, both pid 1)", file: "host/local-limiter.js", from: 'if (!(age > this.leaseMs)) return "run_once_store_locked";', to: 'if (!(age > this.leaseMs) && !seen.text.includes(`"pid":${process.pid}`)) return "run_once_store_locked";' },
+  { name: "T1.16 R14: stale takeover does not check the moved lock is the one judged stale", file: "host/local-limiter.js", from: "if (moved === staleText) {", to: "if (true) {" },
+  { name: "T1.16 R15: no lock ownership check before a redemption", file: "host/local-limiter.js", from: 'if (!this.ownsLock()) {\n                this.dropLock();\n                return { ok: false, refused: "run_once_store_locked" };\n            }\n            if (!this.loadJournal())', to: "if (!this.loadJournal())" },
+  { name: "T1.16 R16: journal not re-read before a redemption", file: "host/local-limiter.js", from: "if (!this.loadJournal()) {\n                this.onceRefusal", to: "if (false) {\n                this.onceRefusal" },
+  { name: "T1.16 R17: heartbeat does not renew the lock lease", file: "host/local-limiter.js", from: "utimesSync(this.lockPath, now, now);", to: "" },
+  { name: "T1.16 R18: close() removes a lock another owner holds", file: "host/local-limiter.js", from: "if (this.ownsLock()) {\n                try {\n                    unlinkSync(this.lockPath);", to: "if (true) {\n                try {\n                    unlinkSync(this.lockPath);" },
+  { name: "T1.16 R19: a limiter that found the journal held never retries", file: "host/local-limiter.js", from: "this.openJournal();\n        if (once && this.onceRefusal !== null)", to: "void 0;\n        if (once && this.onceRefusal !== null)" },
+  { name: "T1.16 R8: concurrent takes not serialized", file: "host/local-limiter.js", from: "const run = this.queue.then(() => this.takeNow(rules));", to: "const run = this.takeNow(rules);" },
+  { name: "T1.16 R9: Node host gives the limiter no journal", file: "host/server.js", from: "new LocalLimiter({ journalPath: env.NHE_RELAY_APPROVAL_JOURNAL })", to: "new LocalLimiter()" },
+  { name: "T1.16 R10: weak signing key accepted", file: "src/harness/approval-channel.js", from: "if (!signingKeyStrong(signingKey))", to: "if (false)" },
+  { name: "T1.16 R11: conformance check accepts a non-idempotent channel", file: "tools/approval-conformance.mjs", from: "id1 !== null && id2 === id1", to: "id1 !== null" },
+  { name: "T1.16 R12: conformance check accepts any signing input", file: "tools/approval-conformance.mjs", from: '.digest("hex") === a.signature;', to: '.digest("hex").length === 64;' },
 ];
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
 // line (a guard split over two lines) is still found.
-function pattern(from) {
+export function pattern(from) {
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
-let bad = 0;
-for (const m of MUTANTS) {
-  const orig = readFileSync(m.file, "utf8");
-  const re = pattern(m.from);
-  if (!re.test(orig)) {
-    console.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
-    bad++;
-    continue;
-  }
-  try {
-    writeFileSync(m.file, orig.replace(re, () => m.to));
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" } });
-    const out = (r.stdout ?? "") + (r.stderr ?? "");
-    const failed = /^# fail (\d+)/m.exec(out);
-    if (r.status !== 0 && failed && Number(failed[1]) > 0) console.log(`killed       ${m.name}: ${failed[1]} test(s) failed`);
-    else {
-      console.log(`SURVIVED     ${m.name} (exit ${r.status})`);
-      console.log(out.split("\n").slice(-12).join("\n"));
-      bad++;
-    }
-  } finally {
-    writeFileSync(m.file, orig);
-  }
+/** How many times a mutant's `from` occurs in `text` under the tool's own matcher. */
+export function countMatches(text, from) {
+  return (text.match(new RegExp(pattern(from).source, "g")) ?? []).length;
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
-process.exit(bad === 0 ? 0 : 1);
+
+/** The text with the mutant applied (its first match replaced), exactly as the tool writes it. */
+export function applyMutant(text, m) {
+  return text.replace(pattern(m.from), () => m.to);
+}
+
+/**
+ * Apply each mutant in turn under `cwd`, run `node --test` there, and restore the file. Returns
+ * the number of mutants not killed (a survivor, or a guard text that is not found).
+ */
+export function runGuard(mutants, { cwd = process.cwd(), log = console.log } = {}) {
+  let bad = 0;
+  for (const m of mutants) {
+    const file = join(cwd, m.file);
+    const orig = readFileSync(file, "utf8");
+    const re = pattern(m.from);
+    if (!re.test(orig)) {
+      log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
+      bad++;
+      continue;
+    }
+    try {
+      writeFileSync(file, applyMutant(orig, m));
+      const env = { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" };
+      // Run as a top-level test run even when the guard itself runs under node --test.
+      delete env.NODE_TEST_CONTEXT;
+      const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { cwd, encoding: "utf8", env });
+      const out = (r.stdout ?? "") + (r.stderr ?? "");
+      const failed = /^# fail (\d+)/m.exec(out);
+      if (r.status !== 0 && failed && Number(failed[1]) > 0) log(`killed       ${m.name}: ${failed[1]} test(s) failed`);
+      else {
+        log(`SURVIVED     ${m.name} (exit ${r.status})`);
+        log(out.split("\n").slice(-12).join("\n"));
+        bad++;
+      }
+    } finally {
+      writeFileSync(file, orig);
+    }
+  }
+  return bad;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // --only <text>: run only the mutants whose name contains <text> (e.g. --only "T1.16").
+  const oi = process.argv.indexOf("--only");
+  const only = oi >= 0 ? process.argv[oi + 1] ?? "" : null;
+  const selected = only === null ? MUTANTS : MUTANTS.filter((m) => m.name.includes(only));
+  let bad = runGuard(selected);
+  if (selected.length === 0) {
+    console.log(`no mutant matches --only ${only}`);
+    bad++;
+  }
+  console.log(bad === 0 ? `all ${selected.length} mutants killed` : `${bad} mutant(s) not killed`);
+  process.exit(bad === 0 ? 0 : 1);
+}

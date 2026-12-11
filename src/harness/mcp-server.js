@@ -22,6 +22,7 @@ import { issueReceipt } from "../chain.js";
 import { createWalkthrough, verifyWalkthrough, turnReceiptFields, isLocalSoulUrl, walkthroughStoreParams } from "./walkthrough.js";
 import { createPlan, revisePlan, proposalCards } from "./plan.js";
 import { createWorkspace, reuseLeftover, cleanWorkspace } from "./workspace.js";
+import { createProposal, verifyApproval, redeemApproval, APPROVAL_CONTRACT } from "./approval-channel.js";
 
 const SERVER_INFO = { name: "nhe-relay", version: "0.1.0" };
 const SERVER_CAPS = { tools: { listChanged: false } };
@@ -235,7 +236,17 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
     return { status: 200, body: { jsonrpc: "2.0", id, error: { code: -32602, message: "invalid_params" } } };
   }
   const toolName = params.name;
-  const args = params.arguments ?? {};
+  const rawArgs = params.arguments ?? {};
+  // A caller may bring a signed _approval from an earlier proposal. It is taken out of the
+  // arguments here, before anything else sees them: Tiresias, the approval channel and the
+  // backend only ever see the real tool arguments, never the token.
+  const hasApproval = typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs) && Object.hasOwn(rawArgs, "_approval");
+  const callerApproval = hasApproval ? rawArgs._approval : undefined;
+  let args = rawArgs;
+  if (hasApproval) {
+    args = { ...rawArgs };
+    delete args._approval;
+  }
   const tool = findTool(toolName);
   if (!tool) {
     return { status: 200, body: { jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${toolName}` } } };
@@ -245,7 +256,112 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
   const policyDecision = await decide(deps, harness, identity, toolName, args);
   if (policyDecision.action !== "proceed") {
     const supervised = policyDecision.action === "request_approval";
-    const meta = await receiptFor(env, deps, identity, toolName, supervised ? "supervised" : "denied");
+
+    if (supervised) {
+      // The caller may bring a signed _approval from a previous proposal. If present, verify it
+      // and proceed only when it is a valid approval for THIS exact tool and arguments, redeemed
+      // here for the first time. If absent, create a proposal at the approval channel and return
+      // the pending id; the call does not run.
+      if (hasApproval) {
+        const cleanArgs = args;
+        let verified = await verifyApproval(env, harness, identity, toolName, cleanArgs, callerApproval, deps.now ? deps.now() : Date.now());
+        if (!verified.ok && verified.reason === "approval_denied") {
+          // A verified deny burns its approval id: nothing can later run under that id.
+          const burned = await redeemApproval(deps, callerApproval);
+          if (!burned.ok && burned.reason !== "approval_already_used") verified = { ok: false, reason: `approval_denied, ${burned.reason}` };
+        }
+        if (verified.ok) {
+          // The approval is valid and bound to this call. Grant check, then redeem (run once),
+          // then dispatch with the clean arguments, so the backend never sees _approval.
+          const emp = findEmployee(harness, identity.employeeId);
+          if (!emp || !hasGrant(emp.grants, toolName)) {
+            const meta = await receiptFor(env, deps, identity, toolName, "denied");
+            return {
+              status: 200,
+              body: {
+                jsonrpc: "2.0", id,
+                result: { isError: true, content: [{ type: "text", text: "Grant denied: employee lacks grant for " + toolName }], _meta: meta }
+              }
+            };
+          }
+          // Run once: the first redemption of this approval id wins; a replay of the same signed
+          // approval, or a counter store that cannot answer, is refused and the call is not run.
+          const redeemed = await redeemApproval(deps, callerApproval);
+          if (!redeemed.ok) {
+            const meta = await receiptFor(env, deps, identity, toolName, "denied");
+            return {
+              status: 200,
+              body: {
+                jsonrpc: "2.0", id,
+                result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${redeemed.reason}. The call was not run.` }], _meta: meta }
+              }
+            };
+          }
+          let approvedResult;
+          try {
+            approvedResult = await dispatchTool(toolName, cleanArgs, env, deps, identity, harness);
+          } catch (e) {
+            const meta = await receiptFor(env, deps, identity, toolName, "error");
+            return {
+              status: 200,
+              body: {
+                jsonrpc: "2.0", id,
+                result: { isError: true, content: [{ type: "text", text: `Backend error: ${e instanceof Error ? e.message : "unknown"}` }], _meta: meta }
+              }
+            };
+          }
+          const okMeta = await receiptFor(env, deps, identity, toolName, "ok");
+          if (approvedResult.structuredContent) {
+            return {
+              status: 200,
+              body: { jsonrpc: "2.0", id, result: { isError: false, content: [{ type: "text", text: JSON.stringify(approvedResult.structuredContent) }], structuredContent: approvedResult.structuredContent, _meta: okMeta } }
+            };
+          }
+          return {
+            status: 200,
+            body: { jsonrpc: "2.0", id, result: { isError: false, content: approvedResult.content ?? [{ type: "text", text: JSON.stringify(approvedResult) }], _meta: okMeta } }
+          };
+        }
+        // The approval is invalid, denied or expired. Refuse; a retry with no _approval creates a
+        // new proposal with a new approval id.
+        const meta = await receiptFor(env, deps, identity, toolName, "denied");
+        return {
+          status: 200,
+          body: {
+            jsonrpc: "2.0", id,
+            result: { isError: true, content: [{ type: "text", text: `Approval not valid: ${verified.reason}. The call was not run.` }], _meta: meta }
+          }
+        };
+      }
+
+      // No _approval: create a proposal at the approval channel. The call does not run.
+      const proposal = await createProposal(deps, harness, identity, toolName, args);
+      if (!proposal.ok) {
+        const meta = await receiptFor(env, deps, identity, toolName, "denied");
+        return {
+          status: 200,
+          body: {
+            jsonrpc: "2.0", id,
+            result: { isError: true, content: [{ type: "text", text: `Approval required but the approval channel is unavailable: ${proposal.reason}. The call was not run.` }], _meta: meta }
+          }
+        };
+      }
+      const pendingMeta = await receiptFor(env, deps, identity, toolName, "supervised");
+      return {
+        status: 200,
+        body: {
+          jsonrpc: "2.0", id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: `Approval required: ${policyDecision.reason}. The call was not run. Pending approval id: ${proposal.approval_id} (${APPROVAL_CONTRACT})` }],
+            _meta: { ...pendingMeta, approval_id: proposal.approval_id }
+          }
+        }
+      };
+    }
+
+    // Deny: the call does not run, no proposal is created.
+    const meta = await receiptFor(env, deps, identity, toolName, "denied");
     return {
       status: 200,
       body: {
@@ -253,9 +369,7 @@ async function handleToolCall(rpc, env, deps, identity, harness) {
         id,
         result: {
           isError: true,
-          content: [{ type: "text", text: supervised
-            ? `Approval required: ${policyDecision.reason}. The call was not run.`
-            : `Policy denied: ${policyDecision.reason}` }],
+          content: [{ type: "text", text: `Policy denied: ${policyDecision.reason}` }],
           _meta: meta
         }
       }

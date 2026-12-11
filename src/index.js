@@ -50,6 +50,9 @@ async function readCapped(request, cap) {
     const buf = new Uint8Array(await request.arrayBuffer());
     return buf.length > cap ? null : buf;
 }
+// The deployed entry: wrangler.jsonc "main" is this file and host/server.js calls this default
+// export's fetch. test/worker-entry.test.js runs both over a staged copy whose relay.config.js is
+// the harness example, as an operator deploys it.
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
@@ -149,6 +152,9 @@ export default {
                 harness: config?.harness ?? null,
                 headers: authOnlyHeaders(request.headers),
                 fetcher: (u, init) => fetch(u, init),
+                // The run-once counter for supervised approvals (T1.16): the same strongly
+                // consistent limiter store, so an approval id redeems once across isolates.
+                take: deps.take,
                 env,
                 now: Date.now,
                 log,
