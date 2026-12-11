@@ -14,8 +14,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { buildInstaller, collectModules, main as buildMain } from "../tools/build-installer.mjs";
-import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList } from "../tools/verify-installer.mjs";
+import { buildInstaller, collectModules, nonLiteralLoad, sourceCommit, main as buildMain } from "../tools/build-installer.mjs";
+import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, main as verifyMain } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
@@ -37,6 +37,14 @@ const pubPath = join(work, "trusted.pub.pem");
 writeFileSync(pubPath, K.pub);
 process.on("exit", () => rmSync(work, { recursive: true, force: true }));
 
+// Revocation and anti-rollback always run (Decided by Cristian 2026-12-10, "On by default
+// (Recommended)"), so every passing verify supplies both: an empty revoked-keys list (revokes
+// nothing) and a floor of 0.0.0 (accepts any version).
+const OPTS = Object.freeze({ revocationList: "", versionFloor: "0.0.0" });
+const emptyList = join(work, "revoked-none.txt");
+writeFileSync(emptyList, "# no key revoked\n");
+const POLICY = ["--revoked-keys", emptyList, "--version-floor", "0.0.0"];
+
 let n = 0;
 /** A fresh artefact with one fake image tar, signed with K. */
 async function fresh(opts = {}) {
@@ -48,7 +56,7 @@ async function fresh(opts = {}) {
 }
 
 function cli(dir, pub = pubPath) {
-    const args = [VERIFY, dir];
+    const args = [VERIFY, dir, ...POLICY];
     if (pub) args.push("--pubkey", pub);
     const r = spawnSync(process.execPath, args, { encoding: "utf8" });
     return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
@@ -61,7 +69,7 @@ function flipByte(path, at = 10) {
 }
 
 async function refusedNaming(dir, path) {
-    const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+    const r = await verifyInstaller(dir, loadPublicKey(K.pub), OPTS);
     assert.equal(r.ok, false, `expected a refusal naming ${path}`);
     assert.ok(r.problems.some((p) => p.path === path), `problems ${JSON.stringify(r.problems)} do not name ${path}`);
     const c = cli(dir);
@@ -191,7 +199,7 @@ describe("verify-installer: refusals, each naming the file", () => {
         const bytes = Buffer.from("[]\n");
         writeFileSync(mPath, bytes);
         writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), OPTS);
         assert.equal(r.ok, false);
         assert.ok(r.problems.some((p) => p.reason === "not a JSON object"), JSON.stringify(r.problems));
     });
@@ -199,7 +207,7 @@ describe("verify-installer: refusals, each naming the file", () => {
     it("manifest.sig is not a base64 ed25519 signature (plain text)", async () => {
         const dir = await fresh();
         writeFileSync(join(dir, "manifest.sig"), "this is not a valid signature\n");
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), OPTS);
         assert.equal(r.ok, false);
         assert.ok(r.problems.some((p) => p.reason === "not a base64 ed25519 signature"), JSON.stringify(r.problems));
     });
@@ -212,7 +220,7 @@ describe("verify-installer: refusals, each naming the file", () => {
         const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
         writeFileSync(mPath, bytes);
         writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), OPTS);
         assert.equal(r.ok, false);
         assert.ok(r.problems.some((p) => p.reason === "listed twice in manifest"), JSON.stringify(r.problems));
     });
@@ -225,7 +233,7 @@ describe("verify-installer: refusals, each naming the file", () => {
         const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
         writeFileSync(mPath, bytes);
         writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub));
+        const r = await verifyInstaller(dir, loadPublicKey(K.pub), OPTS);
         assert.equal(r.ok, false);
         assert.ok(r.problems.some((p) => p.reason === "manifest names its own control file"), JSON.stringify(r.problems));
     });
@@ -233,7 +241,7 @@ describe("verify-installer: refusals, each naming the file", () => {
     it("a trusted key that is not Ed25519 (RSA): refused, never a silent fallback", async () => {
         const dir = await fresh();
         const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey;
-        const r = await verifyInstaller(dir, rsa);
+        const r = await verifyInstaller(dir, rsa, OPTS);
         assert.equal(r.ok, false);
         assert.ok(r.problems.some((p) => /no trusted ed25519 key/.test(p.reason)), JSON.stringify(r.problems));
     });
@@ -273,7 +281,7 @@ describe("build-installer and verify-installer: CLI exit codes and provenance", 
         assert.equal(code, 0, lines.join("\n"));
         assert.match(lines.join("\n"), /^BUILT nhe-relay /m);
         assert.equal(existsSync(join(out, "manifest.json")), true);
-        assert.equal((await verifyInstaller(out, loadPublicKey(K.pub))).ok, true);
+        assert.equal((await verifyInstaller(out, loadPublicKey(K.pub), OPTS)).ok, true);
     });
 
     it("build CLI: an unknown argument is a usage refusal, exit 2, nothing written", async () => {
@@ -303,6 +311,27 @@ describe("build-installer and verify-installer: CLI exit codes and provenance", 
         const head = g.status === 0 ? g.stdout.trim() : null;
         assert.equal(m.source_commit, head);
         if (head !== null) assert.match(m.source_commit, /^[0-9a-f]{40,64}$/);
+    });
+
+    it("sourceCommit: the trimmed git output, or null when git fails (checked without needing git)", () => {
+        const calls = [];
+        const head = sourceCommit("/some/root", (cmd, args, o) => {
+            calls.push([cmd, args, o.cwd]);
+            return "0123456789abcdef0123456789abcdef01234567\n";
+        });
+        assert.equal(head, "0123456789abcdef0123456789abcdef01234567");
+        assert.deepEqual(calls, [["git", ["rev-parse", "HEAD"], "/some/root"]]);
+        assert.equal(sourceCommit("/x", () => { throw new Error("no git"); }), null);
+    });
+
+    it("verify CLI in process: an unknown argument returns exactly 2, a refusal exactly 1, OK exactly 0", async () => {
+        const dir = await fresh();
+        const out = [];
+        assert.strictEqual(await verifyMain([dir, "--pubkey", pubPath, ...POLICY, "--bogus"], (l) => out.push(l), () => {}), 2);
+        assert.strictEqual(await verifyMain([dir, "--pubkey", pubPath, ...POLICY], (l) => out.push(l), () => {}), 0);
+        assert.match(out.join("\n"), /^OK nhe-relay 0\.1\.0: \d+ files verified, signature by key [0-9a-f]{64}$/m);
+        flipByte(join(dir, "src", "relay.js"));
+        assert.strictEqual(await verifyMain([dir, "--pubkey", pubPath, ...POLICY], (l) => out.push(l), () => {}), 1);
     });
 
     it("verify CLI: an unknown flag or a second directory is a usage refusal, exit 2", async () => {
@@ -377,6 +406,36 @@ describe("build-installer: fails closed", () => {
         assert.throws(() => collectModules("host/server.js", root), /left-pad/);
     });
 
+    // Security review of PR #18 at a55821b38e2c: the literal-only scan missed import(x).
+    it("a load whose specifier is not a string literal (import(x), template, require(x), createRequire): refuses", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        const loose = [
+            'const name = "left-pad";\nexport const a = await import(name);\n',
+            "export const a = await import(`./${process.env.X}.js`);\n",
+            "const n = 'left-pad';\nexport const a = require(n);\n",
+            'import { createRequire } from "node:module";\nconst n = "x";\nexport const a = createRequire(import.meta.url)(n);\n',
+            'import { createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nconst n = "x";\nexport const a = rq(n);\n',
+        ];
+        for (const text of loose) {
+            writeFileSync(join(root, "host", "a.js"), text);
+            assert.throws(() => collectModules("host/server.js", root), /host\/a\.js loads a module whose specifier is not a string literal/, text);
+        }
+        // Literal loads of relative modules still pass, including a JSDoc import() type.
+        writeFileSync(join(root, "host", "b.js"), "export const b = 1;\n");
+        writeFileSync(join(root, "host", "a.js"), '/** @type {import("./b.js").b} */\nexport const a = await import("./b.js");\n');
+        assert.deepEqual(collectModules("host/server.js", root), ["host/a.js", "host/b.js", "host/server.js"]);
+    });
+
+    it("nonLiteralLoad: names the call for each non-literal form, null for literal ones", () => {
+        assert.equal(nonLiteralLoad("import(x)"), "import(");
+        assert.equal(nonLiteralLoad("const rq = createRequire(u);\nrq(p)"), "rq(");
+        assert.equal(nonLiteralLoad('const rq = createRequire(u);\nrq("./b.js")'), null);
+        assert.equal(nonLiteralLoad('import("./a.js"); require("./b.js")'), null);
+        assert.equal(collectModules().includes("host/server.js"), true, "the relay's own modules have no non-literal load");
+    });
+
     it("a failure after the output was created removes it: no half-written artefact", async () => {
         const root = mkdtempSync(join(work, "src-"));
         mkdirSync(join(root, "host"));
@@ -395,89 +454,148 @@ describe("build-installer: fails closed", () => {
     });
 });
 
-/** Run the verify CLI on dir with the trusted key and the extra arguments as given. */
+/** Run the verify CLI on dir with the trusted key and exactly the extra arguments given (no
+ *  policy flags added). */
 function cliWith(dir, extra) {
     const r = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath, ...extra], { encoding: "utf8" });
-    return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+    return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? ""), stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
-// The two optional inputs (anti-rollback, revocation) are enforced whenever they are supplied:
-// a flag given with no value, an empty value, or a list that cannot be read is a refusal with
-// the reason named, never a skipped check (review of PR #18 at c6dd11ac2bd3).
-describe("verify-installer CLI: --installed-version and --revoked-keys fail closed", () => {
-    it("--installed-version valid: lower is refused (exit 1), equal is allowed (exit 0)", async () => {
+const FLOOR = ["--version-floor", "0.0.0"];
+const LIST = ["--revoked-keys", emptyList];
+
+// Decided by Cristian 2026-12-10, ruling "On by default (Recommended)": revocation and
+// anti-rollback always run. No opt-out flag means the check runs; a missing, unreadable or
+// malformed list, or a missing floor, is a refusal; only --insecure-skip-revocation /
+// --insecure-skip-rollback skips one, warned on stderr and recorded in the output.
+describe("verify-installer CLI: revocation and anti-rollback on by default", () => {
+    it("no flags + no revocation list: refused, exit 1, never OK", async () => {
         const dir = await fresh();
-        const lower = cliWith(dir, ["--installed-version", "0.2.0"]);
+        for (const extra of [[], FLOOR]) {
+            const c = cliWith(dir, extra);
+            assert.equal(c.status, 1, c.out);
+            assert.match(c.out, /^REFUSED \(revocation list\): no revocation list given; revocation is checked by default$/m);
+            assert.doesNotMatch(c.out, /^OK /m);
+        }
+    });
+
+    it("no flags + no version floor: refused, exit 1, never OK", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, LIST);
+        assert.equal(c.status, 1, c.out);
+        assert.match(c.out, /^REFUSED \(version floor\): no version floor given; anti-rollback is checked by default$/m);
+        assert.doesNotMatch(c.out, /^OK /m);
+    });
+
+    it("no flags + a revoked key: refused, exit 1; a list naming another key: exit 0", async () => {
+        const dir = await fresh();
+        const listed = join(work, `revoked-listed-${n}.txt`);
+        writeFileSync(listed, "# revoked\n" + keyId(loadPublicKey(K.pub)) + "\n");
+        const r = cliWith(dir, ["--revoked-keys", listed, ...FLOOR]);
+        assert.equal(r.status, 1, r.out);
+        assert.match(r.out, /^REFUSED manifest\.json: key is revoked$/m);
+        const other = join(work, `revoked-other-${n}.txt`);
+        writeFileSync(other, "a".repeat(64) + "\n");
+        const ok = cliWith(dir, ["--revoked-keys", other, ...FLOOR]);
+        assert.equal(ok.status, 0, ok.out);
+        assert.doesNotMatch(ok.out, /INSECURE/);
+    });
+
+    it("no flags + a downgrade below the floor: refused, exit 1; the same version: exit 0", async () => {
+        const dir = await fresh();
+        const lower = cliWith(dir, [...LIST, "--version-floor", "0.2.0"]);
         assert.equal(lower.status, 1, lower.out);
-        assert.match(lower.out, /REFUSED manifest\.json: version 0\.1\.0 is lower than installed 0\.2\.0/);
-        const same = cliWith(dir, ["--installed-version", "0.1.0"]);
+        assert.match(lower.out, /^REFUSED manifest\.json: version 0\.1\.0 is lower than the floor 0\.2\.0$/m);
+        const same = cliWith(dir, [...LIST, "--version-floor", "0.1.0"]);
         assert.equal(same.status, 0, same.out);
         assert.match(same.out, /^OK nhe-relay 0\.1\.0/m);
     });
 
-    it("--installed-version with no value (last argument): usage refusal naming the flag, exit 2", async () => {
+    it("--insecure-skip-revocation: runs without a list, warns on stderr, records the skip in the OK line", async () => {
         const dir = await fresh();
-        const c = cliWith(dir, ["--installed-version"]);
-        assert.equal(c.status, 2, c.out);
-        assert.match(c.out, /--installed-version needs a value/);
-        assert.doesNotMatch(c.out, /^OK /m);
+        const c = cliWith(dir, ["--insecure-skip-revocation", ...FLOOR]);
+        assert.equal(c.status, 0, c.out);
+        assert.match(c.stderr, /^WARNING: INSECURE: --insecure-skip-revocation given: the revocation check is NOT run on this artefact$/m);
+        assert.match(c.stdout, /^OK nhe-relay 0\.1\.0: .* \[INSECURE: skipped by explicit opt-out: revocation\]$/m);
+        assert.doesNotMatch(c.out, /rollback/);
     });
 
-    it("--installed-version followed by another flag: the flag is not taken as the value, exit 2", async () => {
+    it("--insecure-skip-rollback: runs without a floor, warns on stderr, records the skip; the floor is not applied", async () => {
         const dir = await fresh();
-        const c = spawnSync(process.execPath, [VERIFY, dir, "--installed-version", "--pubkey", pubPath], { encoding: "utf8" });
-        assert.equal(c.status, 2, c.stdout);
-        assert.match(c.stdout, /--installed-version needs a value/);
+        const c = cliWith(dir, ["--insecure-skip-rollback", ...LIST]);
+        assert.equal(c.status, 0, c.out);
+        assert.match(c.stderr, /^WARNING: INSECURE: --insecure-skip-rollback given: the rollback check is NOT run on this artefact$/m);
+        assert.match(c.stdout, /^OK .* \[INSECURE: skipped by explicit opt-out: rollback\]$/m);
+        assert.doesNotMatch(c.out, /revocation check/);
     });
 
-    it("--installed-version empty string: usage refusal naming the flag, exit 2", async () => {
+    it("both opt-outs: both warned and both recorded; a refusal also carries the record", async () => {
         const dir = await fresh();
-        const c = cliWith(dir, ["--installed-version", ""]);
-        assert.equal(c.status, 2, c.out);
-        assert.match(c.out, /--installed-version needs a value/);
+        const both = ["--insecure-skip-rollback", "--insecure-skip-revocation"];
+        const c = cliWith(dir, both);
+        assert.equal(c.status, 0, c.out);
+        assert.equal((c.stderr.match(/^WARNING: INSECURE: /gm) ?? []).length, 2, c.stderr);
+        assert.match(c.stdout, /\[INSECURE: skipped by explicit opt-out: revocation, rollback\]$/m);
+        flipByte(join(dir, "src", "relay.js"));
+        const bad = cliWith(dir, both);
+        assert.equal(bad.status, 1, bad.out);
+        assert.match(bad.stdout, /^REFUSED src\/relay\.js: .* \[INSECURE: skipped by explicit opt-out: revocation, rollback\]$/m);
     });
 
-    it("--installed-version unreadable (not a version): refused, exit 1, reason named", async () => {
+    it("in process: opt-out warnings go to the warn channel, results to the log channel", async () => {
         const dir = await fresh();
-        for (const v of ["abc", "1..2", "0.1.x", " "]) {
-            const c = cliWith(dir, ["--installed-version", v]);
-            assert.equal(c.status, v === " " ? 2 : 1, `${JSON.stringify(v)}: ${c.out}`);
-            if (v !== " ") assert.match(c.out, /REFUSED manifest\.json: installed version is not a valid version string/);
+        const log = [];
+        const warn = [];
+        const code = await verifyMain([dir, "--pubkey", pubPath, "--insecure-skip-revocation", ...FLOOR], (l) => log.push(l), (l) => warn.push(l));
+        assert.strictEqual(code, 0);
+        assert.deepEqual(warn, ["WARNING: INSECURE: --insecure-skip-revocation given: the revocation check is NOT run on this artefact"]);
+        assert.equal(log.length, 1);
+        assert.match(log[0], /^OK .* \[INSECURE: skipped by explicit opt-out: revocation\]$/);
+    });
+
+    it("an opt-out together with the input it skips: usage refusal, exit 2", async () => {
+        const dir = await fresh();
+        for (const extra of [["--insecure-skip-revocation", ...LIST, ...FLOOR], ["--insecure-skip-rollback", ...LIST, ...FLOOR]]) {
+            const c = cliWith(dir, extra);
+            assert.equal(c.status, 2, c.out);
+            assert.match(c.out, /^usage: an --insecure-skip-\* flag was given together with the input of the check it skips/m);
+            assert.doesNotMatch(c.out, /^OK /m);
         }
     });
 
-    it("--revoked-keys valid: a listed key is refused (exit 1), an unlisted key is allowed (exit 0)", async () => {
+    it("--version-floor with no value, a flag as value, or an empty value: usage refusal naming the flag, exit 2", async () => {
         const dir = await fresh();
-        const listed = join(work, `revoked-listed-${n}.txt`);
-        writeFileSync(listed, "# revoked\n" + keyId(loadPublicKey(K.pub)) + "\n");
-        const r = cliWith(dir, ["--revoked-keys", listed]);
-        assert.equal(r.status, 1, r.out);
-        assert.match(r.out, /REFUSED manifest\.json: key is revoked/);
-        const other = join(work, `revoked-other-${n}.txt`);
-        writeFileSync(other, "a".repeat(64) + "\n");
-        const ok = cliWith(dir, ["--revoked-keys", other]);
-        assert.equal(ok.status, 0, ok.out);
+        for (const args of [[...LIST, "--version-floor"], ["--version-floor", "--pubkey", pubPath, ...LIST], [...LIST, "--version-floor", ""]]) {
+            const r = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath, ...args], { encoding: "utf8" });
+            assert.equal(r.status, 2, r.stdout);
+            assert.match(r.stdout, /--version-floor needs a value/);
+            assert.doesNotMatch(r.stdout, /^OK /m);
+        }
     });
 
-    it("--revoked-keys with no value (last argument): usage refusal naming the flag, exit 2", async () => {
+    it("--version-floor not a version: refused, exit 1, reason named (a blank value is usage, exit 2)", async () => {
         const dir = await fresh();
-        const c = cliWith(dir, ["--revoked-keys"]);
-        assert.equal(c.status, 2, c.out);
-        assert.match(c.out, /--revoked-keys needs a value/);
-        assert.doesNotMatch(c.out, /^OK /m);
+        for (const v of ["abc", "1..2", "0.1.x", " "]) {
+            const c = cliWith(dir, [...LIST, "--version-floor", v]);
+            assert.equal(c.status, v === " " ? 2 : 1, `${JSON.stringify(v)}: ${c.out}`);
+            if (v !== " ") assert.match(c.out, /^REFUSED \(version floor\): version floor is not a valid version string$/m);
+        }
     });
 
-    it("--revoked-keys empty string: usage refusal naming the flag, exit 2", async () => {
+    it("--revoked-keys with no value or an empty value: usage refusal naming the flag, exit 2", async () => {
         const dir = await fresh();
-        const c = cliWith(dir, ["--revoked-keys", ""]);
-        assert.equal(c.status, 2, c.out);
-        assert.match(c.out, /--revoked-keys needs a value/);
+        for (const args of [[...FLOOR, "--revoked-keys"], [...FLOOR, "--revoked-keys", ""]]) {
+            const c = cliWith(dir, args);
+            assert.equal(c.status, 2, c.out);
+            assert.match(c.out, /--revoked-keys needs a value/);
+            assert.doesNotMatch(c.out, /^OK /m);
+        }
     });
 
     it("--revoked-keys unreadable (no such file, or a directory): refused, exit 1, reason named", async () => {
         const dir = await fresh();
         for (const p of [join(work, "no-such-revocation-list.txt"), work]) {
-            const c = cliWith(dir, ["--revoked-keys", p]);
+            const c = cliWith(dir, ["--revoked-keys", p, ...FLOOR]);
             assert.equal(c.status, 1, `${p}: ${c.out}`);
             assert.match(c.out, /REFUSED \(revocation list\): revoked-keys list cannot be read/);
             assert.doesNotMatch(c.out, /^OK /m);
@@ -488,81 +606,139 @@ describe("verify-installer CLI: --installed-version and --revoked-keys fail clos
         const dir = await fresh();
         const bad = join(work, `revoked-bad-${n}.txt`);
         writeFileSync(bad, "not-a-key-id\n");
-        const c = cliWith(dir, ["--revoked-keys", bad]);
+        const c = cliWith(dir, ["--revoked-keys", bad, ...FLOOR]);
         assert.equal(c.status, 1, c.out);
-        assert.match(c.out, /REFUSED \(revocation list\): revocation list is malformed or unreadable/);
+        assert.match(c.out, /^REFUSED \(revocation list\): revocation list is malformed or unreadable$/m);
     });
 });
 
-describe("verify-installer: anti-rollback and key revocation", () => {
-    it("a bundle whose version is lower than the installed one is refused", async () => {
+describe("verifyInstaller: revocation and anti-rollback on by default", () => {
+    const key = () => loadPublicKey(K.pub);
+    const reasons = (r) => r.problems.map((p) => `${p.path}: ${p.reason}`);
+
+    it("no options at all: refused for the missing revocation list", async () => {
         const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: "0.2.0" });
+        const r = await verifyInstaller(dir, key());
         assert.equal(r.ok, false);
-        assert.ok(r.problems.some((p) => /lower than installed/.test(p.reason)), JSON.stringify(r.problems));
+        assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"]);
+        assert.deepEqual(r.skipped, []);
     });
 
-    it("first install (no installed version) is allowed", async () => {
+    it("a revocation list that is not a string (null, undefined): refused as missing", async () => {
         const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: null });
-        assert.equal(r.ok, true, JSON.stringify(r.problems));
-        const r2 = await verifyInstaller(dir, loadPublicKey(K.pub), {});
-        assert.equal(r2.ok, true, JSON.stringify(r2.problems));
+        for (const revocationList of [null, undefined, 42]) {
+            const r = await verifyInstaller(dir, key(), { revocationList, versionFloor: "0.0.0" });
+            assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"], String(revocationList));
+        }
     });
 
-    it("same version as installed is allowed", async () => {
+    it("a malformed revocation list: refused (cannot tell is never a pass)", async () => {
         const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { installedVersion: "0.1.0" });
-        assert.equal(r.ok, true, JSON.stringify(r.problems));
+        const r = await verifyInstaller(dir, key(), { revocationList: "not-a-valid-key-id", versionFloor: "0.0.0" });
+        assert.deepEqual(reasons(r), ["(revocation list): revocation list is malformed or unreadable"]);
     });
 
-    it("a bundle signed by a revoked key is refused", async () => {
+    it("a list but no version floor (absent or null): refused for the missing floor", async () => {
         const dir = await fresh();
-        const kid = keyId(loadPublicKey(K.pub));
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: kid });
+        for (const versionFloor of [undefined, null]) {
+            const r = await verifyInstaller(dir, key(), { revocationList: "" , versionFloor });
+            assert.deepEqual(reasons(r), ["(version floor): no version floor given; anti-rollback is checked by default"]);
+        }
+    });
+
+    it("a version floor that is not a version: refused", async () => {
+        const dir = await fresh();
+        for (const versionFloor of ["abc", "1..2", "", " "]) {
+            const r = await verifyInstaller(dir, key(), { revocationList: "", versionFloor });
+            assert.deepEqual(reasons(r), ["(version floor): version floor is not a valid version string"], JSON.stringify(versionFloor));
+        }
+    });
+
+    it("a bundle signed by a revoked key is refused; a list naming another key is allowed", async () => {
+        const dir = await fresh();
+        const kid = keyId(key());
+        const r = await verifyInstaller(dir, key(), { revocationList: `# old\n${"a".repeat(64)}\n${kid}\n`, versionFloor: "0.0.0" });
+        assert.deepEqual(reasons(r), ["manifest.json: key is revoked"]);
+        const ok = await verifyInstaller(dir, key(), { revocationList: "a".repeat(64), versionFloor: "0.0.0" });
+        assert.equal(ok.ok, true, JSON.stringify(ok.problems));
+        assert.deepEqual(ok.skipped, []);
+    });
+
+    it("a bundle below the floor is refused; at or above the floor is allowed", async () => {
+        const dir = await fresh();
+        const low = await verifyInstaller(dir, key(), { revocationList: "", versionFloor: "0.1.1" });
+        assert.deepEqual(reasons(low), ["manifest.json: version 0.1.0 is lower than the floor 0.1.1"]);
+        for (const versionFloor of ["0.1.0", "0.0.9", "0"]) {
+            const r = await verifyInstaller(dir, key(), { revocationList: "", versionFloor });
+            assert.equal(r.ok, true, `${versionFloor}: ${JSON.stringify(r.problems)}`);
+        }
+    });
+
+    it("a signed manifest whose own version is not a version: refused, not compared", async () => {
+        const dir = await fresh();
+        const mPath = join(dir, "manifest.json");
+        const m = JSON.parse(readFileSync(mPath, "utf8"));
+        m.version = "latest";
+        const bytes = Buffer.from(JSON.stringify(m, null, 2) + "\n");
+        writeFileSync(mPath, bytes);
+        writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+        const r = await verifyInstaller(dir, key(), OPTS);
+        assert.deepEqual(reasons(r), ["manifest.json: manifest version is not a valid version string"]);
+    });
+
+    it("explicit opt-outs (exactly true) skip the check and are listed in skipped; anything else is not an opt-out", async () => {
+        const dir = await fresh();
+        const kid = keyId(key());
+        const noRev = await verifyInstaller(dir, key(), { skipRevocation: true, versionFloor: "0.0.0" });
+        assert.equal(noRev.ok, true, JSON.stringify(noRev.problems));
+        assert.deepEqual(noRev.skipped, ["revocation"]);
+        const noRoll = await verifyInstaller(dir, key(), { revocationList: "", skipRollback: true });
+        assert.equal(noRoll.ok, true, JSON.stringify(noRoll.problems));
+        assert.deepEqual(noRoll.skipped, ["rollback"]);
+        const both = await verifyInstaller(dir, key(), { skipRevocation: true, skipRollback: true });
+        assert.deepEqual(both.skipped, ["revocation", "rollback"]);
+        // A skipped revocation check ignores a list; a skipped rollback check ignores a floor.
+        const ignored = await verifyInstaller(dir, key(), { skipRevocation: true, revocationList: kid, skipRollback: true, versionFloor: "9.9.9" });
+        assert.equal(ignored.ok, true, JSON.stringify(ignored.problems));
+        for (const truthy of ["yes", 1, "true"]) {
+            const r = await verifyInstaller(dir, key(), { skipRevocation: truthy, skipRollback: truthy });
+            assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"], String(truthy));
+        }
+    });
+
+    it("a refusal of the artefact itself still lists the opt-outs in skipped", async () => {
+        const dir = await fresh();
+        unlinkSync(join(dir, "manifest.sig"));
+        const r = await verifyInstaller(dir, key(), { skipRevocation: true, skipRollback: true });
         assert.equal(r.ok, false);
-        assert.ok(r.problems.some((p) => p.reason === "key is revoked"), JSON.stringify(r.problems));
+        assert.deepEqual(r.skipped, ["revocation", "rollback"]);
     });
 
-    it("a revocation list that does not list the key is allowed", async () => {
-        const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: "a".repeat(64) });
-        assert.equal(r.ok, true, JSON.stringify(r.problems));
-    });
-
-    it("a malformed revocation list is refused (cannot tell is never a pass)", async () => {
-        const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: "not-a-valid-key-id" });
-        assert.equal(r.ok, false);
-        assert.ok(r.problems.some((p) => /malformed or unreadable/.test(p.reason)), JSON.stringify(r.problems));
-    });
-
-    it("an unreadable revocation list (null) is refused", async () => {
-        const dir = await fresh();
-        const r = await verifyInstaller(dir, loadPublicKey(K.pub), { revocationList: null });
-        assert.equal(r.ok, false);
-        assert.ok(r.problems.some((p) => /malformed or unreadable/.test(p.reason)), JSON.stringify(r.problems));
-    });
-
-    it("compareVersions: ordering", () => {
+    it("compareVersions and isVersion", () => {
         assert.equal(compareVersions("0.1.0", "0.2.0"), -1);
         assert.equal(compareVersions("0.1.0", "0.1.0"), 0);
         assert.equal(compareVersions("0.2.0", "0.1.0"), 1);
         assert.equal(compareVersions("1.0.0", "0.9.9"), 1);
+        assert.equal(compareVersions("0.10.0", "0.9.0"), 1);
         assert.equal(compareVersions("0.1", "0.1.0"), 0);
+        assert.equal(compareVersions("0.1.0.1", "0.1.0"), 1);
         assert.throws(() => compareVersions("a.b.c", "0.1.0"), /invalid version/);
         assert.throws(() => compareVersions("0.1.0", ""), /invalid version/);
         assert.throws(() => compareVersions("0.1.0", "1..2"), /invalid version/);
+        assert.throws(() => compareVersions(1, "1"), /invalid version/);
+        for (const v of ["0", "0.1.0", "10.20.30"]) assert.equal(isVersion(v), true, v);
+        for (const v of ["", " ", "1..2", "0.1.x", "v1", null, undefined, 1]) assert.equal(isVersion(v), false, String(v));
     });
 
     it("parseRevocationList: valid, empty and malformed", () => {
-        assert.equal(parseRevocationList("not-a-string"), null);
+        assert.equal(parseRevocationList(42), null);
         assert.equal(parseRevocationList("bad"), null);
+        assert.equal(parseRevocationList("A".repeat(64)), null);
         const a = parseRevocationList("a".repeat(64));
         assert.ok(a instanceof Set);
         assert.equal(a.size, 1);
-        const b = parseRevocationList("# comment\n" + "b".repeat(64) + "\n\n");
-        assert.equal(b.size, 1);
+        const b = parseRevocationList("# comment\n" + "b".repeat(64) + "  # trailing\n\n");
+        assert.deepEqual([...b], ["b".repeat(64)]);
         const c = parseRevocationList("");
         assert.equal(c.size, 0);
     });

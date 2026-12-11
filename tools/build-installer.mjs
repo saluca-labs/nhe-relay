@@ -16,7 +16,8 @@
 // The relay has no dependencies, so there is nothing to vendor: installing is copying the
 // directory and running `node host/server.js` (Node 20+). The build refuses a module that
 // imports or requires anything but a relative path or a node: builtin (including require(),
-// createRequire() and same-line imports), because that would need the network.
+// createRequire() and same-line imports), because that would need the network, and any load
+// call whose specifier is not a string literal (import(x)), because it cannot tell what it loads.
 //
 // Fail closed: no key, or a key that is not Ed25519, means no artefact. The files are copied
 // first and hashed after the copy; the manifest is signed last; the finished artefact is then
@@ -39,6 +40,23 @@ const DYNAMIC_IMPORT = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
 const REQUIRE = /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
 const CREATE_REQUIRE_INLINE = /\bcreateRequire\s*\([^)]*\)\s*\(\s*["']([^"']+)["']\s*\)/g;
 const CREATE_REQUIRE_ASSIGN = /\b(?:const|let|var)\s+(\w+)\s*=\s*createRequire\s*\(/g;
+// A load call whose argument is not exactly one string literal: import(x), import(`./${n}`),
+// require(name), createRequire(...)(x). The build cannot tell what such a call loads, so it
+// refuses it (security review of PR #18 at a55821b38e2c: the literal-only scan missed import(x)).
+const LITERAL_ARG = `(?!["'][^"'\\n]*["']\\s*\\))`;
+const NON_LITERAL_LOAD = new RegExp(`(?:\\b(?:import|require)|\\bcreateRequire\\s*\\([^)]*\\))\\s*\\(\\s*${LITERAL_ARG}`);
+
+/** The first load call in text whose specifier is not a string literal, or null when there is
+ *  none. Covers import(), require(), createRequire() inline and a createRequire() variable. */
+export function nonLiteralLoad(text) {
+    const m = NON_LITERAL_LOAD.exec(text);
+    if (m) return m[0];
+    for (const a of text.matchAll(CREATE_REQUIRE_ASSIGN)) {
+        const c = new RegExp(`\\b${a[1]}\\s*\\(\\s*${LITERAL_ARG}`).exec(text);
+        if (c) return c[0];
+    }
+    return null;
+}
 
 /** Extract every module specifier from source text: static and dynamic imports, require() calls,
  *  and createRequire() results (inline or via a variable). Conservative: a false positive (flagging
@@ -71,6 +89,8 @@ export function collectModules(entry = ENTRY, root = ROOT) {
         if (seen.has(rel)) return;
         seen.add(rel);
         const text = readFileSync(join(root, rel), "utf8");
+        const loose = nonLiteralLoad(text);
+        if (loose !== null) throw new Error(`${rel} loads a module whose specifier is not a string literal (${loose.trim()}); the build cannot tell what it would fetch`);
         const specs = extractSpecifiers(text);
         for (const spec of specs) {
             if (spec.startsWith("node:")) continue;
@@ -93,9 +113,11 @@ export function loadPrivateKey(pem) {
     return key;
 }
 
-function sourceCommit(root) {
+/** The git HEAD of root, or null when it cannot be read. run is execFileSync, replaceable in tests
+ *  so the result is checked even where git is absent. */
+export function sourceCommit(root, run = execFileSync) {
     try {
-        return execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        return run("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     } catch {
         return null;
     }
@@ -152,7 +174,10 @@ export async function buildInstaller({ keyPem, out, imageTars = [], root = ROOT 
         writeFileSync(join(out, MANIFEST), bytes);
         writeFileSync(join(out, SIGNATURE), sig.toString("base64") + "\n");
 
-        const check = await verifyInstaller(out, pub);
+        // Self-check of the fresh output with every check on: revocation with an empty list (the
+        // builder holds the key, so nothing is revoked from its side) and the built version as the
+        // floor. The consumer's own list and floor apply at install time.
+        const check = await verifyInstaller(out, pub, { revocationList: "", versionFloor: manifest.version });
         if (!check.ok) throw new Error(`built artefact does not verify: ${check.problems.map((p) => `${p.path}: ${p.reason}`).join("; ")}`);
         return { out, manifest };
     } catch (e) {

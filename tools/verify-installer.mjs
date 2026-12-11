@@ -5,7 +5,8 @@
 // trusted Ed25519 public key. Fails closed: any doubt is a refusal, never a warning.
 //
 // Usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem>
-//        [--installed-version <ver>] [--revoked-keys <file>]
+//        --revoked-keys <file> --version-floor <ver>
+//        [--insecure-skip-revocation] [--insecure-skip-rollback]
 //   exit 0  every check holds
 //   exit 1  refused; one line per problem, each naming the file
 //   exit 2  usage error (no directory, no trusted key, a key that is not Ed25519)
@@ -13,15 +14,18 @@
 // The trusted key always comes from the caller. The artefact never supplies its own key: a
 // bundle that carries the key it was signed with proves nothing.
 //
-// Checks, in order: manifest.json and manifest.sig exist; the signature over the exact bytes of
+// Checks, in order: the policy inputs (revocation list, version floor) are present and well
+// formed; manifest.json and manifest.sig exist; the signature over the exact bytes of
 // manifest.json verifies with the trusted key; the manifest is well formed and every path in it
-// is a plain relative path; every file the manifest names exists with the listed size and
-// sha256; no file, link or other entry exists that the manifest does not name. Optional checks
-// when the caller supplies them: anti-rollback (a bundle whose version is lower than the version
-// recorded as installed is refused) and key revocation (a bundle signed by a key whose id is in a
-// revoked-keys list is refused; an unreadable or malformed list is itself a refusal). Optional
-// means "enforced whenever supplied": either flag given with no value or an empty value is a
-// usage refusal (exit 2), never a skipped check.
+// is a plain relative path; the signing key is not revoked; the bundle version is not below the
+// floor; every file the manifest names exists with the listed size and sha256; no file, link or
+// other entry exists that the manifest does not name.
+//
+// Decided by Cristian 2026-12-10, ruling "On by default (Recommended)": key revocation and
+// anti-rollback ALWAYS run. A missing, unreadable or malformed revocation list, or a missing or
+// malformed version floor, is a refusal (exit 1), never a pass. Skipping either check needs an
+// explicit --insecure-skip-revocation / --insecure-skip-rollback flag, which is warned about on
+// stderr and recorded in the verifier's output (the OK line and the result's `skipped` list).
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from "node:fs";
@@ -74,13 +78,18 @@ export function sha256File(path) {
     });
 }
 
+/** True for a dot-separated numeric version string: every segment one or more digits. */
+export function isVersion(v) {
+    return typeof v === "string" && v.split(".").every((s) => DIGITS.test(s));
+}
+
 /** Compare two dot-separated numeric version strings. Returns -1, 0, or 1. Throws when either is
  *  not a version: every segment must be one or more digits, so "", "1..2" and " " are refused
  *  rather than read as 0. */
 export function compareVersions(a, b) {
-    const pa = String(a).split(".");
-    const pb = String(b).split(".");
-    if (!pa.every((s) => DIGITS.test(s)) || !pb.every((s) => DIGITS.test(s))) throw new Error(`invalid version: ${a} or ${b}`);
+    if (!isVersion(a) || !isVersion(b)) throw new Error(`invalid version: ${a} or ${b}`);
+    const pa = a.split(".");
+    const pb = b.split(".");
     const len = Math.max(pa.length, pb.length);
     for (let i = 0; i < len; i++) {
         const da = Number(pa[i] ?? 0);
@@ -177,30 +186,50 @@ function manifestProblems(m) {
  * Verify an artefact directory against a trusted public key.
  * @param {string} dir
  * @param {import("node:crypto").KeyObject} trustedKey
- * @param {{ installedVersion?: string|null, revocationList?: string|null }} [opts]
- *   installedVersion: when set, a bundle whose version is lower is refused (anti-rollback).
- *   revocationList: when set (a string), parsed as a list of revoked key ids; a key whose id is
- *     listed is refused. null or a malformed string is a refusal (cannot tell is never a pass).
- * @returns {Promise<{ ok: boolean, problems: { path: string, reason: string }[], manifest?: any }>}
+ * @param {{ revocationList?: string, versionFloor?: string, skipRevocation?: boolean, skipRollback?: boolean }} [opts]
+ *   revocationList: the text of the revoked-keys list (an empty string revokes nothing). Required:
+ *     absent, not a string, or malformed is a refusal (cannot tell is never a pass).
+ *   versionFloor: the lowest version this host accepts (the installed version, or the floor the
+ *     consumer pins). Required: absent or not a version is a refusal; a bundle below it is refused.
+ *   skipRevocation / skipRollback: explicit, insecure opt-outs (exactly true); listed in `skipped`.
+ * @returns {Promise<{ ok: boolean, problems: { path: string, reason: string }[], skipped: string[], manifest?: any }>}
  */
 export async function verifyInstaller(dir, trustedKey, opts = {}) {
-    if (!trustedKey || trustedKey.asymmetricKeyType !== "ed25519") {
-        return { ok: false, problems: [{ path: "(trusted key)", reason: "no trusted ed25519 key given" }] };
+    const skipped = [];
+    const refuse = (path, reason) => ({ ok: false, problems: [{ path, reason }], skipped });
+    if (!trustedKey || trustedKey.asymmetricKeyType !== "ed25519") return refuse("(trusted key)", "no trusted ed25519 key given");
+
+    // 0. Policy inputs, on by default (Decided by Cristian 2026-12-10, "On by default
+    //    (Recommended)"): only an explicit opt-out skips a check; anything missing is a refusal.
+    let revoked = null;
+    if (opts.skipRevocation === true) skipped.push("revocation");
+    else {
+        if (typeof opts.revocationList !== "string") return refuse("(revocation list)", "no revocation list given; revocation is checked by default");
+        revoked = parseRevocationList(opts.revocationList);
+        if (revoked === null) return refuse("(revocation list)", "revocation list is malformed or unreadable");
     }
+    let floor = null;
+    if (opts.skipRollback === true) skipped.push("rollback");
+    else {
+        if (typeof opts.versionFloor !== "string") return refuse("(version floor)", "no version floor given; anti-rollback is checked by default");
+        if (!isVersion(opts.versionFloor)) return refuse("(version floor)", "version floor is not a valid version string");
+        floor = opts.versionFloor;
+    }
+
     const mPath = join(dir, MANIFEST);
     const sPath = join(dir, SIGNATURE);
     const missing = [];
     for (const [name, p] of [[MANIFEST, mPath], [SIGNATURE, sPath]]) {
         if (!existsSync(p) || !lstatSync(p).isFile()) missing.push({ path: name, reason: "missing" });
     }
-    if (missing.length) return { ok: false, problems: missing };
+    if (missing.length) return { ok: false, problems: missing, skipped };
 
     // 1. The signature, before anything in the manifest is believed.
     const mBytes = readFileSync(mPath);
     const sig = parseSignature(readFileSync(sPath, "latin1"));
-    if (!sig) return { ok: false, problems: [{ path: SIGNATURE, reason: "not a base64 ed25519 signature" }] };
+    if (!sig) return refuse(SIGNATURE, "not a base64 ed25519 signature");
     if (!edVerify(null, mBytes, trustedKey, sig)) {
-        return { ok: false, problems: [{ path: SIGNATURE, reason: "signature does not verify with the trusted key" }] };
+        return refuse(SIGNATURE, "signature does not verify with the trusted key");
     }
 
     // 2. The manifest's shape.
@@ -208,32 +237,22 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
     try {
         manifest = JSON.parse(mBytes.toString("utf8"));
     } catch {
-        return { ok: false, problems: [{ path: MANIFEST, reason: "not valid JSON" }] };
+        return refuse(MANIFEST, "not valid JSON");
     }
     const shape = manifestProblems(manifest);
-    if (shape.length) return { ok: false, problems: shape };
+    if (shape.length) return { ok: false, problems: shape, skipped };
     if (manifest.key_id !== keyId(trustedKey)) {
-        return { ok: false, problems: [{ path: MANIFEST, reason: "key_id does not name the trusted key" }] };
+        return refuse(MANIFEST, "key_id does not name the trusted key");
     }
 
-    // 3. Key revocation: a key whose id is in the revoked-keys list is refused. An unreadable or
-    //    malformed list is itself a refusal (cannot tell is never a pass).
-    if (opts.revocationList !== undefined) {
-        const revoked = parseRevocationList(opts.revocationList);
-        if (revoked === null) return { ok: false, problems: [{ path: "(revocation list)", reason: "revocation list is malformed or unreadable" }] };
-        if (revoked.has(manifest.key_id)) return { ok: false, problems: [{ path: MANIFEST, reason: "key is revoked" }] };
-    }
+    // 3. Key revocation (always, unless explicitly skipped): a listed key is refused.
+    if (revoked !== null && revoked.has(manifest.key_id)) return refuse(MANIFEST, "key is revoked");
 
-    // 4. Anti-rollback: a bundle whose version is lower than the installed one is refused. No
-    //    installed version (null or undefined) means first install: allowed.
-    if (opts.installedVersion !== undefined && opts.installedVersion !== null) {
-        let cmp;
-        try {
-            cmp = compareVersions(manifest.version, opts.installedVersion);
-        } catch {
-            return { ok: false, problems: [{ path: MANIFEST, reason: "installed version is not a valid version string" }] };
-        }
-        if (cmp < 0) return { ok: false, problems: [{ path: MANIFEST, reason: `version ${manifest.version} is lower than installed ${opts.installedVersion}` }] };
+    // 4. Anti-rollback (always, unless explicitly skipped): a bundle below the floor is refused,
+    //    and so is a bundle whose own version cannot be compared.
+    if (floor !== null) {
+        if (!isVersion(manifest.version)) return refuse(MANIFEST, "manifest version is not a valid version string");
+        if (compareVersions(manifest.version, floor) < 0) return refuse(MANIFEST, `version ${manifest.version} is lower than the floor ${floor}`);
     }
 
     // 5. What is on disk against what the manifest lists.
@@ -261,7 +280,7 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
         }
         if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: "sha256 differs from manifest" });
     }
-    return { ok: problems.length === 0, problems, manifest };
+    return { ok: problems.length === 0, problems, skipped, manifest };
 }
 
 /** The value after a flag, or null when there is none: end of the arguments, an empty or
@@ -272,23 +291,28 @@ function flagValue(args) {
     return args.shift();
 }
 
-/** CLI. Returns the exit code; prints one line per problem. */
-export async function main(argv, log = console.log) {
+/** The explicit, insecure opt-outs: flag -> the check it skips (as named in `skipped`). */
+export const INSECURE_FLAGS = { "--insecure-skip-revocation": "revocation", "--insecure-skip-rollback": "rollback" };
+
+/** CLI. Returns the exit code; prints one line per problem on log, opt-out warnings on warn. */
+export async function main(argv, log = console.log, warn = console.error) {
     const args = [...argv];
     let dir = null;
     let pub = null;
-    let installedVersion = undefined;
+    let versionFloor = undefined;
     let revokedKeysPath = undefined;
+    const skip = new Set();
     while (args.length) {
         const a = args.shift();
         if (a === "--pubkey") pub = flagValue(args);
-        else if (a === "--installed-version" || a === "--revoked-keys") {
+        else if (Object.hasOwn(INSECURE_FLAGS, a)) skip.add(INSECURE_FLAGS[a]);
+        else if (a === "--version-floor" || a === "--revoked-keys") {
             const v = flagValue(args);
             if (v === null) {
-                log(`usage: ${a} needs a value; the check is enforced whenever the flag is given, never skipped`);
+                log(`usage: ${a} needs a value; the check always runs and a flag without a value is never a skip`);
                 return 2;
             }
-            if (a === "--installed-version") installedVersion = v;
+            if (a === "--version-floor") versionFloor = v;
             else revokedKeysPath = v;
         } else if (dir === null && !a.startsWith("--")) dir = a;
         else {
@@ -297,7 +321,11 @@ export async function main(argv, log = console.log) {
         }
     }
     if (!dir || !pub) {
-        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem> [--installed-version <ver>] [--revoked-keys <file>]");
+        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem> --revoked-keys <file> --version-floor <ver> [--insecure-skip-revocation] [--insecure-skip-rollback]");
+        return 2;
+    }
+    if ((skip.has("revocation") && revokedKeysPath !== undefined) || (skip.has("rollback") && versionFloor !== undefined)) {
+        log("usage: an --insecure-skip-* flag was given together with the input of the check it skips; give one or the other");
         return 2;
     }
     let key;
@@ -311,8 +339,7 @@ export async function main(argv, log = console.log) {
         log(`REFUSED ${dir}: not a directory`);
         return 1;
     }
-    const opts = {};
-    if (installedVersion !== undefined) opts.installedVersion = installedVersion;
+    const opts = { versionFloor, skipRevocation: skip.has("revocation"), skipRollback: skip.has("rollback") };
     if (revokedKeysPath !== undefined) {
         try {
             opts.revocationList = readFileSync(revokedKeysPath, "utf8");
@@ -321,12 +348,16 @@ export async function main(argv, log = console.log) {
             return 1;
         }
     }
+    for (const [flag, check] of Object.entries(INSECURE_FLAGS)) {
+        if (skip.has(check)) warn(`WARNING: INSECURE: ${flag} given: the ${check} check is NOT run on this artefact`);
+    }
     const r = await verifyInstaller(resolve(dir), key, opts);
+    const note = r.skipped.length ? ` [INSECURE: skipped by explicit opt-out: ${r.skipped.join(", ")}]` : "";
     if (!r.ok) {
-        for (const p of r.problems) log(`REFUSED ${p.path}: ${p.reason}`);
+        for (const p of r.problems) log(`REFUSED ${p.path}: ${p.reason}${note}`);
         return 1;
     }
-    log(`OK ${r.manifest.name} ${r.manifest.version}: ${r.manifest.files.length} files verified, signature by key ${r.manifest.key_id}`);
+    log(`OK ${r.manifest.name} ${r.manifest.version}: ${r.manifest.files.length} files verified, signature by key ${r.manifest.key_id}${note}`);
     return 0;
 }
 
