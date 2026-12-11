@@ -22,7 +22,7 @@
 //
 // Run once (ADP-6): a verified approval is REDEEMED before the call runs, in the relay's strongly
 // consistent, durable counter store (the limiter Durable Object; on a self-hosted relay, the
-// LocalLimiter only with a journal file it holds an exclusive lock on, see src/local-limiter.js),
+// LocalLimiter only with a journal file it holds an exclusive lock on, see host/local-limiter.js),
 // with a limit of 1 per approval id. A second presentation of the same signed approval inside its
 // TTL finds the id already used and is refused, also after a restart. A verified deny burns the id
 // the same way. The store unreachable, or not durable, is a refusal, never a run.
@@ -280,7 +280,7 @@ export async function redeemApproval(deps, approval) {
   if (taken && taken.ok === true) return { ok: true };
   if (taken && taken.refused === "approval_once") return { ok: false, reason: "approval_already_used" };
   // A self-hosted store that is not durable or not the single owner of its journal says why
-  // (src/local-limiter.js); still a refusal, with the precise reason.
+  // (host/local-limiter.js); still a refusal, with the precise reason.
   if (taken && typeof taken.refused === "string" && /^run_once_(not_durable|store_locked|store_unreadable)$/.test(taken.refused))
     return { ok: false, reason: "approval_" + taken.refused };
   return { ok: false, reason: "approval_run_once_unavailable" };

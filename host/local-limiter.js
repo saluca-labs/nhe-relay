@@ -7,6 +7,11 @@
 // any CounterStore. This module provides one, plus pruning, behind the same fetch-style
 // interface the Worker entry expects (POST /take with rules as JSON).
 //
+// It lives under host/, not src/: it imports node:fs, node:crypto and node:os, and src/ runs in
+// the Cloudflare Worker, which has no Node modules (worker-ci "Zero dependencies"). The Worker
+// code never imports it; host/server.js builds one and injects it as env.LIMITER, the same
+// fetch-style binding the Worker gets from its Durable Object.
+//
 // Run-once approvals (T1.16, ADP-6) need more than an in-process Map: a restart would forget
 // which approval ids were already redeemed, and a second process would keep its own Map, so a
 // signed approval could run again inside its TTL. The approval_once counters are therefore
@@ -38,7 +43,7 @@
 import { openSync, closeSync, writeSync, fsyncSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, statSync, utimesSync, linkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { takeAll, windowKey } from "./limiter-core.js";
+import { takeAll, windowKey } from "../src/limiter-core.js";
 
 const DAY = 86_400;
 /** Counter key prefix of the run-once approval rules (approval-channel.js approvalOnceRule). */

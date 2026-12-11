@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// T1.16 review round of 2026-12-09 (PR #12 at 7681a34), src/local-limiter.js journal lock:
+// T1.16 review round of 2026-12-09 (PR #12 at 7681a34), host/local-limiter.js journal lock:
 //   (1) the lock owner was the pid alone, and a lock naming our own pid was taken over. Two relay
 //       containers sharing the journal volume both run as pid 1, so the second one took over the
 //       live lock and both could redeem the same approval id (ADP-6 run once broken);
@@ -17,12 +17,12 @@ import { describe, it, expect } from "./expect.js";
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, utimesSync, statSync, appendFileSync, existsSync } from "node:fs";
 import { hostname } from "node:os";
-import { LocalLimiter, ownerToken, LOCK_LEASE_MS } from "../src/local-limiter.js";
+import { LocalLimiter, ownerToken, LOCK_LEASE_MS } from "../host/local-limiter.js";
 import { windowKey } from "../src/limiter-core.js";
 import { redeemApproval, approvalOnceRule } from "../src/harness/approval-channel.js";
 import { durableLimiter, journalPath } from "./support/durable-limiter.js";
 
-const LIMITER_URL = new URL("../src/local-limiter.js", import.meta.url).href;
+const LIMITER_URL = new URL("../host/local-limiter.js", import.meta.url).href;
 const CHANNEL_URL = new URL("../src/harness/approval-channel.js", import.meta.url).href;
 
 const approval = (id = "apr_00112233445566aa") => ({ approval_id: id, ts: Math.floor(Date.now() / 1000) });

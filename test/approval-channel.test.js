@@ -16,7 +16,7 @@ import {
   APPROVAL_CONTRACT
 } from "../src/harness/approval-channel.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
-import { LocalLimiter } from "../src/local-limiter.js";
+import { LocalLimiter } from "../host/local-limiter.js";
 import { durableLimiter, journalPath } from "./support/durable-limiter.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
 import {

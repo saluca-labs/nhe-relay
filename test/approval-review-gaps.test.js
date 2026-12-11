@@ -21,7 +21,7 @@ import {
   verifyApproval, redeemApproval, approvalMessage, signingKeyStrong,
   APPROVAL_SIGNING_KEY_MIN_LEN, APPROVAL_CONTRACT
 } from "../src/harness/approval-channel.js";
-import { LocalLimiter, LOCK_LEASE_MS } from "../src/local-limiter.js";
+import { LocalLimiter, LOCK_LEASE_MS } from "../host/local-limiter.js";
 import { createServer as relayServer } from "../host/server.js";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";

@@ -28,7 +28,7 @@
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import workerDefault from "../src/index.js";
-import { LocalLimiter } from "../src/local-limiter.js";
+import { LocalLimiter } from "./local-limiter.js";
 
 /**
  * Build the env object from process.env. Worker bindings (LIMITER, AI) are replaced by

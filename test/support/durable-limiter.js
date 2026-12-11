@@ -8,7 +8,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalLimiter } from "../../src/local-limiter.js";
+import { LocalLimiter } from "../../host/local-limiter.js";
 
 /** A fresh journal path in its own temporary directory. */
 export function journalPath() {
