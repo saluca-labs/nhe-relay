@@ -85,4 +85,5 @@ Any of these refuses every call within seconds of the new version reaching Cloud
 For a customer who runs the relay on their own host instead of Cloudflare, `tools/build-installer.mjs`
 builds a signed, versioned artefact of `host/server.js` and everything it imports, and
 `tools/verify-installer.mjs` checks it against a trusted Ed25519 public key before anything
-starts. Installing needs no network. See [docs/installer-t1.00a.md](docs/installer-t1.00a.md).
+starts. Key revocation and anti-rollback always run (`--revoked-keys`, `--version-floor`;
+Decided by Cristian 2026-12-10, "On by default (Recommended)"). Installing needs no network. See [docs/installer-t1.00a.md](docs/installer-t1.00a.md).

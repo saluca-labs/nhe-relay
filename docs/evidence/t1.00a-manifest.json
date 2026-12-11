@@ -2,7 +2,7 @@
   "schema": "nhe-relay.installer.manifest/v1",
   "name": "nhe-relay",
   "version": "0.1.0",
-  "source_commit": "342290f728e7f13e3fd3d4943601fb64202dab21",
+  "source_commit": "23c9e01b0e71e8cccc04aefa23e11805aed0b6ca",
   "entry": "host/server.js",
   "run": "node host/server.js",
   "node": ">=20",
@@ -11,7 +11,7 @@
     "file": "manifest.sig",
     "over": "manifest.json"
   },
-  "key_id": "45ceff25cf7793bb4c2efad63ce53884f614d6813765629f2d0b2a293a252f40",
+  "key_id": "d02974ee5b565c0a49dd3fdc9d834e6437d2ce6628e28196f310201af0805df3",
   "files": [
     {
       "path": "Dockerfile",
