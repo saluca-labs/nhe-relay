@@ -50,18 +50,14 @@ async function readCapped(request, cap) {
     const buf = new Uint8Array(await request.arrayBuffer());
     return buf.length > cap ? null : buf;
 }
-/**
- * The Worker entry for one config. The deployed Worker is createWorker() over relay.config.js;
- * tests build one over another config (an example file) and drive it through fetch, so the
- * wiring is checked by running it, not by reading this file as text.
- * @param {unknown} [raw] the config object; defaults to relay.config.js
- */
-export function createWorker(raw = configJson) {
-    return {
+// The deployed entry: wrangler.jsonc "main" is this file and host/server.js calls this default
+// export's fetch. test/worker-entry.test.js runs both over a staged copy whose relay.config.js is
+// the harness example, as an operator deploys it.
+export default {
     async fetch(request, env) {
         const url = new URL(request.url);
         const origin = request.headers.get("origin");
-        const { config, error } = currentConfig(raw);
+        const { config, error } = currentConfig();
         const cors = config ? config.cors : null;
         if (origin !== null && (!cors || !originAllowed(origin, cors))) {
             log({ evt: "cors_refused" });
@@ -169,6 +165,4 @@ export function createWorker(raw = configJson) {
         }
         return json(404, { fallback: true, reason: "not_found" }, origin, cors);
     },
-    };
-}
-export default createWorker();
+};
