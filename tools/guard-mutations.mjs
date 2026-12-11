@@ -7,6 +7,8 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const MUTANTS = [
   { name: "kill switch removed", file: "src/relay.js", from: 'if (env.RELAY_ENABLED !== "yes") return "kill_switch";', to: "" },
@@ -88,38 +90,139 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  { name: "installer I1: file hash not compared", file: "tools/verify-installer.mjs", from: "if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: \"sha256 differs from manifest\" });", to: "" },
+  { name: "installer I2: image tars skipped at verify", file: "tools/verify-installer.mjs", from: "for (const f of manifest.files) {", to: "for (const f of manifest.files.filter((x) => !x.path.startsWith(\"images/\"))) {" },
+  { name: "installer I3: file not in manifest accepted", file: "tools/verify-installer.mjs", from: "if (!listed.has(e.rel)) problems.push({ path: e.rel, reason: \"not in manifest\" });", to: "" },
+  { name: "installer I4: missing file accepted", file: "tools/verify-installer.mjs", from: "problems.push({ path: f.path, reason: \"named in manifest but missing\" });", to: "" },
+  { name: "installer I5: signature not checked", file: "tools/verify-installer.mjs", from: "if (!edVerify(null, mBytes, trustedKey, sig)) {", to: "if (false) {" },
+  { name: "installer I6: missing manifest.sig accepted", file: "tools/verify-installer.mjs", from: "if (!existsSync(p) || !lstatSync(p).isFile()) missing.push({ path: name, reason: \"missing\" });", to: "" },
+  { name: "installer I7: unsafe manifest path accepted", file: "tools/verify-installer.mjs", from: "if (!f || typeof f !== \"object\" || !isSafePath(f.path)) {", to: "if (!f || typeof f !== \"object\") {" },
+  { name: "installer I8: links followed", file: "tools/verify-installer.mjs", from: "if (isLink(d, p, st, real)) out.push({ rel, kind: \"link\" });", to: "if (false) out.push({ rel, kind: \"link\" });" },
+  { name: "installer I9: key_id not checked", file: "tools/verify-installer.mjs", from: "if (manifest.key_id !== keyId(trustedKey)) {", to: "if (false) {" },
+  { name: "installer I10: verify runs with no trusted key", file: "tools/verify-installer.mjs", from: "if (!trustedKey || trustedKey.asymmetricKeyType !== \"ed25519\") return refuse(", to: "if (false) return refuse(" },
+  { name: "installer I11: build signs without a key check", file: "tools/build-installer.mjs", from: "if (typeof keyPem !== \"string\" || keyPem.length === 0) throw new Error(\"no signing key: refusing to build an unsigned artefact\");", to: "" },
+  { name: "installer I12: build accepts a non-Ed25519 key", file: "tools/build-installer.mjs", from: "if (key.asymmetricKeyType !== \"ed25519\") throw new Error(`signing key is ${key.asymmetricKeyType}, not ed25519`);", to: "" },
+  { name: "installer I13: build accepts a package import", file: "tools/build-installer.mjs", from: "if (!spec.startsWith(\"./\") && !spec.startsWith(\"../\")) {", to: "if (false) {" },
+  { name: "installer I14: failed build leaves its output", file: "tools/build-installer.mjs", from: "rmSync(out, { recursive: true, force: true });", to: "" },
+  { name: "installer I15: build overwrites an existing output", file: "tools/build-installer.mjs", from: "if (existsSync(out)) throw new Error(`output already exists: ${out}`);", to: "" },
+  { name: "installer I16: package.json not shipped", file: "tools/build-installer.mjs", from: "export const EXTRA_FILES = [\"package.json\", \"LICENSE\", \"NOTICE\", \"Dockerfile\"];", to: "export const EXTRA_FILES = [\"LICENSE\", \"NOTICE\", \"Dockerfile\"];" },
+  { name: "installer I17: image tars left out of the build", file: "tools/build-installer.mjs", from: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f })), ...images];", to: "const copies = [...files.map((f) => ({ src: join(root, f), rel: f }))];" },
+  { name: "installer I18: manifest not-a-JSON-object guard removed", file: "tools/verify-installer.mjs", from: 'if (m === null || typeof m !== "object" || Array.isArray(m)) return [{ path: MANIFEST, reason: "not a JSON object" }];', to: "" },
+  { name: "installer I19: signature-format guard removed", file: "tools/verify-installer.mjs", from: 'if (!sig) return refuse(SIGNATURE, "not a base64 ed25519 signature");', to: "" },
+  { name: "installer I20: duplicate-path guard removed", file: "tools/verify-installer.mjs", from: 'if (seen.has(fold)) p.push({ path: f.path, reason: "listed twice in manifest" });', to: "" },
+  { name: "installer I21: self-named control file guard removed", file: "tools/verify-installer.mjs", from: 'if (f.path === MANIFEST || f.path === SIGNATURE) p.push({ path: f.path, reason: "manifest names its own control file" });', to: "" },
+  { name: "installer I22: Windows reserved names and trailing dots accepted", file: "tools/verify-installer.mjs", from: 'if (s.endsWith(".")) return false;\n        if (RESERVED.test(s)) return false;', to: "" },
+  { name: "installer I23: require() not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(REQUIRE)) specs.push(m[1]);", to: "" },
+  { name: "installer I24: createRequire inline not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_INLINE)) specs.push(m[1]);", to: "" },
+  { name: "installer I25: createRequire variable not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_ASSIGN)) {", to: "for (const m of []) {" },
+  { name: "installer I26: malformed revocation list not refused", file: "tools/verify-installer.mjs", from: 'if (revoked === null) return refuse("(revocation list)", "revocation list is malformed or unreadable");', to: "" },
+  { name: "installer I27: revoked key not refused", file: "tools/verify-installer.mjs", from: 'if (revoked !== null && revoked.has(manifest.key_id)) return refuse(MANIFEST, "key is revoked");', to: "" },
+  { name: "installer I28: anti-rollback check removed", file: "tools/verify-installer.mjs", from: "if (compareVersions(manifest.version, floor) < 0)", to: "if (false)" },
+  { name: "installer I29: a value-less --version-floor or --revoked-keys is skipped", file: "tools/verify-installer.mjs", from: "if (v === null) {", to: "if (false) {" },
+  { name: "installer I30: an empty or flag-like value is taken as the value", file: "tools/verify-installer.mjs", from: 'if (typeof v !== "string" || v.trim() === "" || v.startsWith("--")) return null;', to: 'if (typeof v !== "string") return null;' },
+  { name: "installer I31: an unreadable revoked-keys list is skipped", file: "tools/verify-installer.mjs", from: "log(`REFUSED (revocation list): revoked-keys list cannot be read: ${revokedKeysPath} (${e.code ?? e.message})`);\n            return 1;", to: 'opts.revocationList = "";' },
+  { name: "installer I32: a non-numeric version segment is read as 0", file: "tools/verify-installer.mjs", from: 'return typeof v === "string" && v.split(".").every((s) => DIGITS.test(s));', to: "return true;" },
+  { name: "installer I33: source_commit not recorded as the git HEAD", file: "tools/build-installer.mjs", from: 'return run("git", ["rev-parse", "HEAD"]', to: 'return !run("git", ["rev-parse", "HEAD"]' },
+  { name: "installer I34: build CLI misreads --key", file: "tools/build-installer.mjs", from: 'if (a === "--key") keyPath = args.shift() ?? null;', to: 'if (a !== "--key") keyPath = args.shift() ?? null;' },
+  { name: "installer I35: build CLI success not exit 0", file: "tools/build-installer.mjs", from: "log(`BUILT ${manifest.name} ${manifest.version} at ${target}: ${manifest.files.length} files, signed by key ${manifest.key_id}`);\n        return 0;", to: "log(`BUILT ${manifest.name} ${manifest.version} at ${target}: ${manifest.files.length} files, signed by key ${manifest.key_id}`);\n        return 1;" },
+  { name: "installer I36: verify CLI unknown argument not exit 2", file: "tools/verify-installer.mjs", from: "log(`usage: unknown argument ${a}`);\n            return 2;", to: "log(`usage: unknown argument ${a}`);\n            return 1;" },
+  { name: "installer I37: no revocation list skips revocation (on by default, Cristian 2026-12-10)", file: "tools/verify-installer.mjs", from: "if (opts.skipRevocation === true)", to: "if (opts.skipRevocation === true || opts.revocationList === undefined)" },
+  { name: "installer I38: no version floor skips anti-rollback (on by default, Cristian 2026-12-10)", file: "tools/verify-installer.mjs", from: "if (opts.skipRollback === true)", to: "if (opts.skipRollback === true || opts.versionFloor === undefined)" },
+  { name: "installer I39: a malformed version floor accepted", file: "tools/verify-installer.mjs", from: 'if (!isVersion(opts.versionFloor)) return refuse("(version floor)", "version floor is not a valid version string");', to: "" },
+  { name: "installer I40: a manifest version that is not a version accepted", file: "tools/verify-installer.mjs", from: 'if (!isVersion(manifest.version)) return refuse(MANIFEST, "manifest version is not a valid version string");', to: "" },
+  { name: "installer I41: an insecure opt-out not warned on stderr", file: "tools/verify-installer.mjs", from: "if (skip.has(check)) warn(", to: "if (false) warn(" },
+  { name: "installer I42: an insecure opt-out not recorded in the output", file: "tools/verify-installer.mjs", from: 'const note = r.skipped.length ? ` [INSECURE: skipped by explicit opt-out: ${r.skipped.join(", ")}]` : "";', to: 'const note = "";' },
+  { name: "installer I43: a non-literal import() or require() accepted by the build", file: "tools/build-installer.mjs", from: "if (loose !== null) throw", to: "if (false) throw" },
+  { name: "installer I44: a non-literal call of a createRequire variable accepted", file: "tools/build-installer.mjs", from: "if (c) return c[0];", to: "" },
+  { name: "installer I45: an opt-out given with the input it skips accepted", file: "tools/verify-installer.mjs", from: 'log("usage: an --insecure-skip-* flag was given together with the input of the check it skips; give one or the other");\n        return 2;', to: "" },
 ];
+
+// The runner below is split into small exported functions with its file and process access
+// passed in, so test/guard-mutations.test.js checks the runner itself under `node --test`
+// (the runner's mutation gate found that no test exercised this loop).
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
 // line (a guard split over two lines) is still found.
-function pattern(from) {
+export function pattern(from) {
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
-let bad = 0;
-for (const m of MUTANTS) {
-  const orig = readFileSync(m.file, "utf8");
+/** The text with the mutant's guard replaced (first match, `to` taken literally), or null when
+ *  the guard text is not in it. */
+export function applyMutant(text, m) {
   const re = pattern(m.from);
-  if (!re.test(orig)) {
-    console.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
-    bad++;
-    continue;
-  }
-  try {
-    writeFileSync(m.file, orig.replace(re, () => m.to));
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" } });
-    const out = (r.stdout ?? "") + (r.stderr ?? "");
-    const failed = /^# fail (\d+)/m.exec(out);
-    if (r.status !== 0 && failed && Number(failed[1]) > 0) console.log(`killed       ${m.name}: ${failed[1]} test(s) failed`);
-    else {
-      console.log(`SURVIVED     ${m.name} (exit ${r.status})`);
-      console.log(out.split("\n").slice(-12).join("\n"));
-      bad++;
-    }
-  } finally {
-    writeFileSync(m.file, orig);
-  }
+  if (!re.test(text)) return null;
+  return text.replace(re, () => m.to);
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
-process.exit(bad === 0 ? 0 : 1);
+
+/** How many tests a mutated run failed: the TAP "# fail N" count, but only when the run also
+ *  exited non-zero. 0 means the mutant survived (or the run cannot tell, which counts the same). */
+export function failedCount(status, out) {
+  const failed = /^# fail (\d+)/m.exec(out);
+  if (status === 0 || failed === null) return 0;
+  return Number(failed[1]);
+}
+
+/**
+ * Apply each mutant in turn, run the tests, restore the file (even when the run throws).
+ * @param {{ name: string, file: string, from: string, to: string }[]} mutants
+ * @param {{ read: (f: string) => string, write: (f: string, t: string) => void,
+ *           runTests: () => { status: number|null, out: string }, log: (l: string) => void }} io
+ * @returns {number} mutants not killed (survived or guard text not found)
+ */
+export function runMutants(mutants, io) {
+  let bad = 0;
+  for (const m of mutants) {
+    const orig = io.read(m.file);
+    const mutated = applyMutant(orig, m);
+    if (mutated === null) {
+      io.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
+      bad++;
+      continue;
+    }
+    try {
+      io.write(m.file, mutated);
+      const r = io.runTests();
+      const n = failedCount(r.status, r.out);
+      if (n > 0) io.log(`killed       ${m.name}: ${n} test(s) failed`);
+      else {
+        io.log(`SURVIVED     ${m.name} (exit ${r.status})`);
+        io.log(r.out.split("\n").slice(-12).join("\n"));
+        bad++;
+      }
+    } finally {
+      io.write(m.file, orig);
+    }
+  }
+  io.log(bad === 0 ? `all ${mutants.length} mutants killed` : `${bad} mutant(s) not killed`);
+  return bad;
+}
+
+/** Set in every test run the runner starts, so a runner reached from inside one refuses. */
+export const CHILD_ENV = "NHE_GUARD_MUTATIONS_CHILD";
+
+/** Real file and process access. Each test run is marked with CHILD_ENV. */
+export function nodeIo(env = process.env) {
+  return {
+    read: (f) => readFileSync(f, "utf8"),
+    write: (f, t) => writeFileSync(f, t),
+    runTests: () => {
+      const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...env, FORCE_COLOR: "0", NO_COLOR: "1", [CHILD_ENV]: "1" } });
+      return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+    },
+    log: (l) => console.log(l),
+  };
+}
+
+/** CLI body: refuses inside a test run the runner started (no recursion), else 0 or 1. */
+export function main(env, mutants, io) {
+  if (env[CHILD_ENV] === "1") throw new Error("guard-mutations refuses to run inside a test run it started");
+  return runMutants(mutants, io) === 0 ? 0 : 1;
+}
+
+export { MUTANTS };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exitCode = main(process.env, MUTANTS, nodeIo());
+}
