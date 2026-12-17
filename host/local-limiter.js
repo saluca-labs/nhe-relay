@@ -51,9 +51,47 @@
 //     kept whole, which costs only its size.
 //   - a journal that cannot be read or written is a refusal ("run_once_store_unreadable"),
 //     never a pass.
+//   - FENCING (review of PR #12 at 85107f1). The lease above is wall-clock best effort: a holder
+//     that stalls (a GC pause, a suspended VM, a clock that runs slow against the other host's)
+//     can still believe its lease is live after another owner has taken the journal over, and
+//     every ownsLock() check is a read that the next instant can make stale. So the lease only
+//     keeps owners from fighting; run once does NOT rest on it. It rests on a fence token kept
+//     in the journal itself, the one file every owner appends to (O_APPEND, so the file is a
+//     single total order of writes):
+//       * each owner, on taking the journal, appends a marker {"fence": n} with n one above the
+//         highest marker in the journal, fsyncs it and reads it back. Fence tokens therefore
+//         only ever increase, across owners, restarts and hosts, without any clock;
+//       * before every redemption the journal is read and its highest marker must be this
+//         owner's own fence; after the redemption record is appended and fsynced, the journal
+//         is read again, and the highest marker must still be this owner's fence and the record
+//         must be in it. Only then does take() say ok and the call run.
+//     Why that is enough: if a newer owner's marker lands in the journal BEFORE a stalled
+//     holder's record, the holder's read-after-write sees it and refuses (the call does not
+//     run; its record only burns the id). If the marker lands AFTER the record, the newer owner
+//     reads the journal after its marker, sees the record, and refuses the id. Either way the
+//     id runs at most once, whatever any clock says. The limit, stated precisely: a stalled
+//     holder may still APPEND a record after it lost the journal (a plain file cannot refuse a
+//     write), and it learns it was fenced only when it reads the journal back, so it refuses
+//     after the fact; what it can never do is RUN a call after losing the journal, because
+//     running comes after that read. A stalled holder's extra record burns an id that then
+//     never runs (fail closed). Which fence a record was written under is not taken from the
+//     writer: it is what the journal says at read-back.
+//   - compaction must not erase a newer owner's records (a stalled holder renaming its own
+//     compacted copy over the journal would). It is fenced too: the journal text that was
+//     judged is kept, the journal is renamed away to <journal>.compacting (atomic: a writer
+//     with the file already open writes into that claimed file and then fails its read-back,
+//     a writer opening it later gets ENOENT, since appends never create the journal), and the
+//     claimed file must still be exactly the judged text. If it is not (anyone wrote
+//     meanwhile) it is put back and the limiter refuses. A crash between the claim and the
+//     rename of the compacted copy leaves no journal and <journal>.compacting beside it: the
+//     relay refuses ("run_once_store_unreadable") until an operator renames it back to the
+//     journal (it holds every record).
+//   - the heartbeat renews the lease with the same claim (rename the lock away, check it is
+//     ours, put the renewed record back with link, which fails if a lock was created
+//     meanwhile), so a stalled heartbeat never overwrites a newer owner's lock.
 // Other counters (rate limits, spend) stay in memory, as before.
 
-import { openSync, closeSync, writeSync, fsyncSync, ftruncateSync, readFileSync, renameSync, unlinkSync, linkSync } from "node:fs";
+import { openSync, closeSync, writeSync, fsyncSync, ftruncateSync, readFileSync, renameSync, unlinkSync, linkSync, constants as fsc } from "node:fs";
 import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -134,6 +172,9 @@ export class LocalLimiter {
      *   io: test hook on the durable steps of journal writes, so a test can check their order or
      *   make one fail: fsync(fd, path) and rename(from, to) run before the real step (a throw
      *   stops it), fsyncDir(dir) stands in for the directory fsync.
+     *   beforeAppend, beforeRenew: test hooks that stand for a stall: beforeAppend runs after
+     *   the pre-redemption checks passed and before the record is appended; beforeRenew runs in
+     *   the heartbeat after the ownership check and before the lease is renewed.
      */
     constructor(opts = {}) {
         this.counts = new Map();
@@ -143,6 +184,8 @@ export class LocalLimiter {
         this.leaseMs = Number.isSafeInteger(opts.leaseMs) && opts.leaseMs > 0 ? opts.leaseMs : LOCK_LEASE_MS;
         this.beforeTakeover = typeof opts.beforeTakeover === "function" ? opts.beforeTakeover : null;
         this.afterLockWrite = typeof opts.afterLockWrite === "function" ? opts.afterLockWrite : null;
+        this.beforeAppend = typeof opts.beforeAppend === "function" ? opts.beforeAppend : null;
+        this.beforeRenew = typeof opts.beforeRenew === "function" ? opts.beforeRenew : null;
         const io = opts.io ?? {};
         this.io = {
             fsync: typeof io.fsync === "function" ? (fd, path) => { io.fsync(fd, path); fsyncSync(fd); } : (fd) => fsyncSync(fd),
@@ -157,6 +200,12 @@ export class LocalLimiter {
         this.timer = null;
         /** The journal id this limiter has seen (header and .id file); null until the journal is open. */
         this.journalId = null;
+        /** This owner's fence token (see FENCING above); null until the journal is taken. */
+        this.fence = null;
+        /** At the last read of the journal: its highest fence marker, its lines and its text. */
+        this.journalFence = 0;
+        this.journalLines = new Set();
+        this.journalText = null;
         /** Whether the journal's directory can be fsynced here (compaction needs it). */
         this.canSyncDir = false;
         /** Why approval_once rules are refused, or null when the journal is usable. */
@@ -178,7 +227,35 @@ export class LocalLimiter {
         } catch {
             this.canSyncDir = false;
         }
-        this.onceRefusal = this.loadJournal() ? null : "run_once_store_unreadable";
+        if (!this.loadJournal()) {
+            this.onceRefusal = "run_once_store_unreadable";
+            return;
+        }
+        // Take a fence one above every fence this journal has seen, write it down, read it back.
+        this.fence = this.journalFence + 1;
+        const marker = JSON.stringify({ fence: this.fence });
+        try {
+            this.appendLines([marker]);
+        } catch {
+            this.onceRefusal = "run_once_store_unreadable";
+            return;
+        }
+        this.onceRefusal = this.checkFence([marker]);
+        if (this.onceRefusal === "run_once_store_locked") this.dropLock();
+    }
+
+    /**
+     * Read the journal back and check this owner still holds it: its highest fence marker is
+     * this owner's fence (a higher one: a newer owner took it, "run_once_store_locked"; a lower
+     * one: our marker is gone, the journal was rolled back, "run_once_store_unreadable"), and
+     * every line in `mustHold` is in it. Returns the refusal, or null.
+     */
+    checkFence(mustHold = []) {
+        if (!this.loadJournal()) return "run_once_store_unreadable";
+        if (this.journalFence > this.fence) return "run_once_store_locked";
+        if (this.journalFence !== this.fence) return "run_once_store_unreadable";
+        for (const line of mustHold) if (!this.journalLines.has(line)) return "run_once_store_unreadable";
+        return null;
     }
 
     /** The lock record this limiter writes: its identity and a lease ending leaseMs from now. */
@@ -284,24 +361,67 @@ export class LocalLimiter {
         return false;
     }
 
-    /** Renew the recorded lease while this limiter still owns a live lease; else give it up. */
+    /**
+     * Renew the recorded lease while this limiter still owns a live lease; else give it up. The
+     * renewal is a compare-and-swap: the lock is renamed to a private claim (atomic), renewed
+     * there only if the claimed record is ours, and linked back (link fails if a lock was
+     * created meanwhile). A stalled heartbeat therefore never overwrites a newer owner's lock.
+     */
     heartbeat() {
         if (!this.lockPath) return;
         if (!this.ownsLock()) {
             this.dropLock();
             return;
         }
-        let fd;
+        if (this.beforeRenew) this.beforeRenew(this.lockPath);
+        const lockPath = this.lockPath;
+        const claim = `${lockPath}.renew-${randomBytes(8).toString("hex")}`;
         try {
-            fd = openSync(this.lockPath, "r+");
-            ftruncateSync(fd, 0);
-            writeSync(fd, this.lockText(), 0);
-            fsyncSync(fd);
+            renameSync(lockPath, claim);
         } catch {
             this.dropLock();
-        } finally {
-            if (fd !== undefined) closeSync(fd);
+            return;
         }
+        let ours = false;
+        try {
+            ours = parseLock(readFileSync(claim, "utf8"))?.id === this.id;
+        } catch {
+            ours = false;
+        }
+        let kept = false;
+        if (ours) {
+            let fd;
+            try {
+                fd = openSync(claim, "r+");
+                ftruncateSync(fd, 0);
+                writeSync(fd, this.lockText(), 0);
+                fsyncSync(fd);
+            } catch {
+                ours = false;
+            } finally {
+                if (fd !== undefined) closeSync(fd);
+            }
+        }
+        try {
+            // Put the lock back: our renewed record, or (not ours) the record we moved.
+            linkSync(claim, lockPath);
+            kept = ours;
+        } catch {
+            // a lock was created meanwhile; its owner keeps it
+        }
+        try {
+            unlinkSync(claim);
+        } catch {
+            // a leftover claim file holds no lock
+        }
+        if (!kept) this.dropLock();
+    }
+
+    /** A redemption refused by checkFence: a newer owner gives up the lock, else the store is unreadable. */
+    fenced(refusal) {
+        if (refusal === "run_once_store_locked") this.dropLock();
+        else this.onceRefusal = refusal;
+        return { ok: false, refused: refusal };
     }
 
     /** Forget the lock without touching the file (it is not ours any more). */
@@ -348,6 +468,9 @@ export class LocalLimiter {
                 // or this limiter has seen it): refuse.
                 if (marker !== null || this.journalId !== null) return false;
                 this.journalId = this.createJournal();
+                this.journalFence = 0;
+                this.journalLines = new Set();
+                this.journalText = JSON.stringify({ journal: this.journalId }) + "\n";
                 return true;
             }
             const lines = text.split("\n");
@@ -356,13 +479,24 @@ export class LocalLimiter {
             if (typeof id !== "string" || !ID_RE.test(id)) throw new Error("journal header missing");
             if (marker !== null && marker !== id) return false;
             if (this.journalId !== null && this.journalId !== id) return false;
+            let fence = 0;
+            const seen = new Set();
             for (const line of lines.slice(1)) {
                 if (line === "") continue;
                 const rec = JSON.parse(line);
+                seen.add(line);
+                if (rec !== null && typeof rec === "object" && "fence" in rec) {
+                    if (!Number.isSafeInteger(rec.fence) || rec.fence < 1) throw new Error("bad fence marker");
+                    fence = Math.max(fence, rec.fence);
+                    continue;
+                }
                 if (typeof rec?.k !== "string" || !rec.k.startsWith(ONCE_PREFIX) || !Number.isSafeInteger(rec.n) || rec.n < 0)
                     throw new Error("bad journal record");
                 this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));
             }
+            this.journalFence = fence;
+            this.journalLines = seen;
+            this.journalText = text;
             if (marker === null) {
                 // A crash between creating the journal and its .id file: adopt the journal's own id.
                 this.writeNewFile(this.journalPath + ".id", id);
@@ -418,11 +552,15 @@ export class LocalLimiter {
         return Promise.resolve();
     }
 
-    /** Append approval_once counters to the journal and fsync. Throws on any I/O error. */
-    appendJournal(entries) {
-        const fd = openSync(this.journalPath, "a");
+    /**
+     * Append whole lines to the journal and fsync. The journal is opened without O_CREAT: an
+     * append never creates a journal that is not there (it was removed, or is being compacted).
+     * Throws on any I/O error.
+     */
+    appendLines(lines) {
+        const fd = openSync(this.journalPath, fsc.O_WRONLY | fsc.O_APPEND);
         try {
-            writeSync(fd, entries.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""));
+            writeSync(fd, lines.map((l) => l + "\n").join(""));
             this.io.fsync(fd, this.journalPath);
         } finally {
             closeSync(fd);
@@ -430,41 +568,84 @@ export class LocalLimiter {
     }
 
     /**
-     * Rewrite the journal to its header and the live counters: temp file, fsync, rename over the
-     * journal, fsync the directory. Throws on any I/O error (the caller refuses).
+     * Rewrite the journal to its header, this owner's fence and the live counters, fenced (see
+     * the header): check the fence, write the compacted copy to a temp file and fsync it, claim
+     * the journal by renaming it to <journal>.compacting, check the claimed file is exactly the
+     * text judged (else put it back and throw), rename the copy over the journal, fsync the
+     * directory. Throws on any I/O error or lost fence (the caller refuses).
      */
-    compactJournal() {
+    compactJournal(cutoff) {
         const tmp = this.journalPath + ".tmp";
+        const claim = this.journalPath + ".compacting";
         try {
             unlinkSync(tmp); // a temp file a crash left behind holds nothing we need
         } catch (e) {
             if (e?.code !== "ENOENT") throw e;
         }
+        if (this.checkFence() !== null) throw new Error("fence lost before compaction");
+        const judged = this.journalText;
+        // The read-back loaded every record again: drop the pruned windows once more.
+        this.dropOld(cutoff);
         const live = [...this.counts].filter(([k]) => k.startsWith(ONCE_PREFIX));
-        this.writeNewFile(tmp, JSON.stringify({ journal: this.journalId }) + "\n" + live.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""));
-        this.io.rename(tmp, this.journalPath);
+        this.writeNewFile(
+            tmp,
+            JSON.stringify({ journal: this.journalId }) + "\n" + JSON.stringify({ fence: this.fence }) + "\n" + live.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""),
+        );
+        renameSync(this.journalPath, claim);
+        let claimed = null;
+        try {
+            claimed = readFileSync(claim, "utf8");
+        } catch {
+            // unreadable: not the text judged
+        }
+        if (claimed !== judged) {
+            // Someone wrote to the journal after it was judged: put it back, do not compact.
+            linkSync(claim, this.journalPath);
+            unlinkSync(claim);
+            unlinkSync(tmp);
+            throw new Error("journal changed during compaction");
+        }
+        try {
+            this.io.rename(tmp, this.journalPath);
+        } catch (e) {
+            // The copy did not land: put the claimed journal back (it holds every record).
+            try {
+                linkSync(claim, this.journalPath);
+                unlinkSync(claim);
+            } catch {
+                // left at <journal>.compacting: the journal is absent, so every redemption refuses
+            }
+            throw e;
+        }
         this.io.fsyncDir(dirname(this.journalPath));
+        unlinkSync(claim);
+    }
+
+    /** Delete counters whose window starts before `cutoff` (seconds). True when a run-once one went. */
+    dropOld(cutoff) {
+        let droppedOnce = false;
+        for (const k of this.counts.keys()) {
+            const start = Number(k.split("|")[2]);
+            if (Number.isFinite(start) && start < cutoff) {
+                this.counts.delete(k);
+                if (k.startsWith(ONCE_PREFIX)) droppedOnce = true;
+            }
+        }
+        return droppedOnce;
     }
 
     /** Prune windows older than two days, at most once an hour. */
     prune(now) {
         if (now - this.lastPruned <= 3_600_000) return;
         const cutoff = Math.floor(now / 1000) - 2 * DAY;
-        let prunedOnce = false;
-        for (const k of this.counts.keys()) {
-            const start = Number(k.split("|")[2]);
-            if (Number.isFinite(start) && start < cutoff) {
-                this.counts.delete(k);
-                if (k.startsWith(ONCE_PREFIX)) prunedOnce = true;
-            }
-        }
+        const prunedOnce = this.dropOld(cutoff);
         this.lastPruned = now;
         // Compact the journal to the counters still live, crash safe (see compactJournal). Only
         // where the directory can be fsynced, and only while the lock is still ours; otherwise the
         // journal is kept whole (it stays correct, it only stays larger).
         if (prunedOnce && this.journalPath && this.onceRefusal === null && this.journalId !== null && this.canSyncDir && this.ownsLock()) {
             try {
-                this.compactJournal();
+                this.compactJournal(cutoff);
             } catch {
                 this.onceRefusal = "run_once_store_unreadable";
             }
@@ -495,29 +676,34 @@ export class LocalLimiter {
                 this.dropLock();
                 return { ok: false, refused: "run_once_store_locked" };
             }
-            if (!this.loadJournal()) {
-                this.onceRefusal = "run_once_store_unreadable";
-                return { ok: false, refused: "run_once_store_unreadable" };
-            }
+            // The journal is read again (a redemption by an earlier owner is seen) and its
+            // highest fence must still be ours.
+            const before = this.checkFence();
+            if (before !== null) return this.fenced(before);
         }
         const result = await takeAll(this, rules, now);
         if (once && result.ok === true) {
-            const entries = rules
+            const lines = rules
                 .filter((r) => r.key.startsWith(ONCE_PREFIX))
                 .map((r) => {
                     const k = windowKey(r, now);
-                    return [k, this.counts.get(k)];
+                    return JSON.stringify({ k, n: this.counts.get(k) });
                 });
+            if (this.beforeAppend) this.beforeAppend(this.journalPath);
             try {
-                this.appendJournal(entries);
+                this.appendLines(lines);
             } catch {
                 // Not written down, so not durable: refuse. The in-memory counter stays taken,
                 // so this id cannot run in this process either (fail closed both ways).
                 this.onceRefusal = "run_once_store_unreadable";
                 return { ok: false, refused: "run_once_store_unreadable" };
             }
-            // Still ours after the write? If the lock moved meanwhile, refuse: the id is burned,
-            // the call does not run (fail closed).
+            // Read back: our record must be in the journal, and no newer owner's fence may stand
+            // in it. This, not the wall-clock lease, is what stops a stalled holder: the id is
+            // burned, the call does not run (fail closed).
+            const after = this.checkFence(lines);
+            if (after !== null) return this.fenced(after);
+            // Still ours after the write? If the lock moved meanwhile, refuse as well.
             if (!this.ownsLock()) {
                 this.dropLock();
                 return { ok: false, refused: "run_once_store_locked" };
