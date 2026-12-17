@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
 import { buildInstaller, collectModules, nonLiteralLoad, sourceCommit, main as buildMain } from "../tools/build-installer.mjs";
-import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, main as verifyMain } from "../tools/verify-installer.mjs";
+import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, OPTIONS, main as verifyMain } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
@@ -308,9 +308,12 @@ describe("build-installer and verify-installer: CLI exit codes and provenance", 
         const dir = await fresh();
         const m = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
         const g = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
-        const head = g.status === 0 ? g.stdout.trim() : null;
-        assert.equal(m.source_commit, head);
-        if (head !== null) assert.match(m.source_commit, /^[0-9a-f]{40,64}$/);
+        // A missing or null source_commit fails: without git both sides were null and the
+        // comparison passed while proving nothing.
+        assert.equal(typeof m.source_commit, "string", `source_commit is ${JSON.stringify(m.source_commit)}`);
+        assert.match(m.source_commit, /^[0-9a-f]{40,64}$/);
+        assert.equal(g.status, 0, `git rev-parse HEAD failed: ${g.stderr ?? g.error}`);
+        assert.equal(m.source_commit, g.stdout.trim());
     });
 
     it("sourceCommit: the trimmed git output, or null when git fails (checked without needing git)", () => {
@@ -468,26 +471,26 @@ function cliWith(dir, extra) {
 const FLOOR = ["--version-floor", "0.0.0"];
 const LIST = ["--revoked-keys", emptyList];
 
-// Decided by Cristian 2026-12-10, ruling "On by default (Recommended)": revocation and
-// anti-rollback always run. No opt-out flag means the check runs; a missing, unreadable or
-// malformed list, or a missing floor, is a refusal; only --insecure-skip-revocation /
-// --insecure-skip-rollback skips one, warned on stderr and recorded in the output.
-describe("verify-installer CLI: revocation and anti-rollback on by default", () => {
-    it("no flags + no revocation list: refused, exit 1, never OK", async () => {
+// Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out
+// flags (Cristian 2026-12-16, '2 go')." Supersedes the 2026-12-10 logged opt-out. Revocation and
+// anti-rollback always run; a missing, unreadable or malformed list, or a missing floor, is a
+// refusal; the removed --insecure-skip-* flags are a usage refusal, never ignored.
+describe("verify-installer CLI: revocation and anti-rollback are mandatory", () => {
+    it("no revocation list: refused, exit 1, never OK", async () => {
         const dir = await fresh();
         for (const extra of [[], FLOOR]) {
             const c = cliWith(dir, extra);
             assert.equal(c.status, 1, c.out);
-            assert.match(c.out, /^REFUSED \(revocation list\): no revocation list given; revocation is checked by default$/m);
+            assert.match(c.out, /^REFUSED \(revocation list\): no revocation list given; revocation is mandatory$/m);
             assert.doesNotMatch(c.out, /^OK /m);
         }
     });
 
-    it("no flags + no version floor: refused, exit 1, never OK", async () => {
+    it("no version floor: refused, exit 1, never OK", async () => {
         const dir = await fresh();
         const c = cliWith(dir, LIST);
         assert.equal(c.status, 1, c.out);
-        assert.match(c.out, /^REFUSED \(version floor\): no version floor given; anti-rollback is checked by default$/m);
+        assert.match(c.out, /^REFUSED \(version floor\): no version floor given; anti-rollback is mandatory$/m);
         assert.doesNotMatch(c.out, /^OK /m);
     });
 
@@ -515,56 +518,47 @@ describe("verify-installer CLI: revocation and anti-rollback on by default", () 
         assert.match(same.out, /^OK nhe-relay 0\.1\.0/m);
     });
 
-    it("--insecure-skip-revocation: runs without a list, warns on stderr, records the skip in the OK line", async () => {
+    it("removed --insecure-skip-revocation / --insecure-skip-rollback: usage refusal naming the flag, exit 2, with or without the inputs", async () => {
         const dir = await fresh();
-        const c = cliWith(dir, ["--insecure-skip-revocation", ...FLOOR]);
-        assert.equal(c.status, 0, c.out);
-        assert.match(c.stderr, /^WARNING: INSECURE: --insecure-skip-revocation given: the revocation check is NOT run on this artefact$/m);
-        assert.match(c.stdout, /^OK nhe-relay 0\.1\.0: .* \[INSECURE: skipped by explicit opt-out: revocation\]$/m);
-        assert.doesNotMatch(c.out, /rollback/);
-    });
-
-    it("--insecure-skip-rollback: runs without a floor, warns on stderr, records the skip; the floor is not applied", async () => {
-        const dir = await fresh();
-        const c = cliWith(dir, ["--insecure-skip-rollback", ...LIST]);
-        assert.equal(c.status, 0, c.out);
-        assert.match(c.stderr, /^WARNING: INSECURE: --insecure-skip-rollback given: the rollback check is NOT run on this artefact$/m);
-        assert.match(c.stdout, /^OK .* \[INSECURE: skipped by explicit opt-out: rollback\]$/m);
-        assert.doesNotMatch(c.out, /revocation check/);
-    });
-
-    it("both opt-outs: both warned and both recorded; a refusal also carries the record", async () => {
-        const dir = await fresh();
-        const both = ["--insecure-skip-rollback", "--insecure-skip-revocation"];
-        const c = cliWith(dir, both);
-        assert.equal(c.status, 0, c.out);
-        assert.equal((c.stderr.match(/^WARNING: INSECURE: /gm) ?? []).length, 2, c.stderr);
-        assert.match(c.stdout, /\[INSECURE: skipped by explicit opt-out: revocation, rollback\]$/m);
-        flipByte(join(dir, "src", "relay.js"));
-        const bad = cliWith(dir, both);
-        assert.equal(bad.status, 1, bad.out);
-        assert.match(bad.stdout, /^REFUSED src\/relay\.js: .* \[INSECURE: skipped by explicit opt-out: revocation, rollback\]$/m);
-    });
-
-    it("in process: opt-out warnings go to the warn channel, results to the log channel", async () => {
-        const dir = await fresh();
-        const log = [];
-        const warn = [];
-        const code = await verifyMain([dir, "--pubkey", pubPath, "--insecure-skip-revocation", ...FLOOR], (l) => log.push(l), (l) => warn.push(l));
-        assert.strictEqual(code, 0);
-        assert.deepEqual(warn, ["WARNING: INSECURE: --insecure-skip-revocation given: the revocation check is NOT run on this artefact"]);
-        assert.equal(log.length, 1);
-        assert.match(log[0], /^OK .* \[INSECURE: skipped by explicit opt-out: revocation\]$/);
-    });
-
-    it("an opt-out together with the input it skips: usage refusal, exit 2", async () => {
-        const dir = await fresh();
-        for (const extra of [["--insecure-skip-revocation", ...LIST, ...FLOOR], ["--insecure-skip-rollback", ...LIST, ...FLOOR]]) {
-            const c = cliWith(dir, extra);
-            assert.equal(c.status, 2, c.out);
-            assert.match(c.out, /^usage: an --insecure-skip-\* flag was given together with the input of the check it skips/m);
-            assert.doesNotMatch(c.out, /^OK /m);
+        for (const flag of ["--insecure-skip-revocation", "--insecure-skip-rollback"]) {
+            for (const extra of [[flag], [flag, ...FLOOR], [flag, ...LIST], [...LIST, ...FLOOR, flag]]) {
+                const c = cliWith(dir, extra);
+                assert.equal(c.status, 2, `${extra.join(" ")}: ${c.out}`);
+                assert.equal(c.stdout, `usage: ${flag} was removed: key revocation and anti-rollback are mandatory and cannot be turned off\n`);
+                assert.doesNotMatch(c.out, /^OK /m);
+            }
         }
+    });
+
+    it("both removed flags together: usage refusal, exit 2, never OK, even with a valid list and floor", async () => {
+        const dir = await fresh();
+        const c = cliWith(dir, ["--insecure-skip-rollback", "--insecure-skip-revocation", ...LIST, ...FLOOR]);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.stdout, /^usage: --insecure-skip-rollback was removed: /m);
+        assert.doesNotMatch(c.out, /^OK /m);
+    });
+
+    it("in process: a removed flag returns exactly 2 and logs one usage line; a near-miss spelling is an unknown argument", async () => {
+        const dir = await fresh();
+        for (const flag of ["--insecure-skip-revocation", "--insecure-skip-rollback"]) {
+            const log = [];
+            assert.strictEqual(await verifyMain([dir, "--pubkey", pubPath, flag, ...LIST, ...FLOOR], (l) => log.push(l)), 2);
+            assert.deepEqual(log, [`usage: ${flag} was removed: key revocation and anti-rollback are mandatory and cannot be turned off`]);
+        }
+        for (const flag of ["--insecure-skip-revocation=1", "--skip-revocation", "--no-rollback"]) {
+            const log = [];
+            assert.strictEqual(await verifyMain([dir, "--pubkey", pubPath, flag, ...LIST, ...FLOOR], (l) => log.push(l)), 2, flag);
+            assert.deepEqual(log, [`usage: unknown argument ${flag}`]);
+        }
+    });
+
+    it("no environment variable turns a check off: an INSECURE/SKIP environment still refuses a missing list and floor", async () => {
+        const dir = await fresh();
+        const env = { ...process.env, NHE_INSECURE_SKIP_REVOCATION: "1", NHE_INSECURE_SKIP_ROLLBACK: "1", INSECURE_SKIP_REVOCATION: "1", SKIP_REVOCATION: "1", SKIP_ROLLBACK: "1" };
+        const r = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath], { encoding: "utf8", env });
+        assert.equal(r.status, 1, r.stdout);
+        assert.match(r.stdout, /^REFUSED \(revocation list\): no revocation list given; revocation is mandatory$/m);
+        assert.equal(readFileSync(VERIFY, "utf8").includes("process.env"), false, "the verifier reads no environment variable");
     });
 
     it("--version-floor with no value, a flag as value, or an empty value: usage refusal naming the flag, exit 2", async () => {
@@ -616,7 +610,7 @@ describe("verify-installer CLI: revocation and anti-rollback on by default", () 
     });
 });
 
-describe("verifyInstaller: revocation and anti-rollback on by default", () => {
+describe("verifyInstaller: revocation and anti-rollback are mandatory", () => {
     const key = () => loadPublicKey(K.pub);
     const reasons = (r) => r.problems.map((p) => `${p.path}: ${p.reason}`);
 
@@ -624,15 +618,14 @@ describe("verifyInstaller: revocation and anti-rollback on by default", () => {
         const dir = await fresh();
         const r = await verifyInstaller(dir, key());
         assert.equal(r.ok, false);
-        assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"]);
-        assert.deepEqual(r.skipped, []);
+        assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is mandatory"]);
     });
 
     it("a revocation list that is not a string (null, undefined): refused as missing", async () => {
         const dir = await fresh();
         for (const revocationList of [null, undefined, 42]) {
             const r = await verifyInstaller(dir, key(), { revocationList, versionFloor: "0.0.0" });
-            assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"], String(revocationList));
+            assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is mandatory"], String(revocationList));
         }
     });
 
@@ -646,7 +639,7 @@ describe("verifyInstaller: revocation and anti-rollback on by default", () => {
         const dir = await fresh();
         for (const versionFloor of [undefined, null]) {
             const r = await verifyInstaller(dir, key(), { revocationList: "" , versionFloor });
-            assert.deepEqual(reasons(r), ["(version floor): no version floor given; anti-rollback is checked by default"]);
+            assert.deepEqual(reasons(r), ["(version floor): no version floor given; anti-rollback is mandatory"]);
         }
     });
 
@@ -665,7 +658,6 @@ describe("verifyInstaller: revocation and anti-rollback on by default", () => {
         assert.deepEqual(reasons(r), ["manifest.json: key is revoked"]);
         const ok = await verifyInstaller(dir, key(), { revocationList: "a".repeat(64), versionFloor: "0.0.0" });
         assert.equal(ok.ok, true, JSON.stringify(ok.problems));
-        assert.deepEqual(ok.skipped, []);
     });
 
     it("a bundle below the floor is refused; at or above the floor is allowed", async () => {
@@ -690,32 +682,44 @@ describe("verifyInstaller: revocation and anti-rollback on by default", () => {
         assert.deepEqual(reasons(r), ["manifest.json: manifest version is not a valid version string"]);
     });
 
-    it("explicit opt-outs (exactly true) skip the check and are listed in skipped; anything else is not an opt-out", async () => {
+    it("removed opt-outs skipRevocation / skipRollback (any value): refused, never a skip, even with a valid list and floor", async () => {
         const dir = await fresh();
         const kid = keyId(key());
-        const noRev = await verifyInstaller(dir, key(), { skipRevocation: true, versionFloor: "0.0.0" });
-        assert.equal(noRev.ok, true, JSON.stringify(noRev.problems));
-        assert.deepEqual(noRev.skipped, ["revocation"]);
-        const noRoll = await verifyInstaller(dir, key(), { revocationList: "", skipRollback: true });
-        assert.equal(noRoll.ok, true, JSON.stringify(noRoll.problems));
-        assert.deepEqual(noRoll.skipped, ["rollback"]);
-        const both = await verifyInstaller(dir, key(), { skipRevocation: true, skipRollback: true });
-        assert.deepEqual(both.skipped, ["revocation", "rollback"]);
-        // A skipped revocation check ignores a list; a skipped rollback check ignores a floor.
-        const ignored = await verifyInstaller(dir, key(), { skipRevocation: true, revocationList: kid, skipRollback: true, versionFloor: "9.9.9" });
-        assert.equal(ignored.ok, true, JSON.stringify(ignored.problems));
-        for (const truthy of ["yes", 1, "true"]) {
-            const r = await verifyInstaller(dir, key(), { skipRevocation: truthy, skipRollback: truthy });
-            assert.deepEqual(reasons(r), ["(revocation list): no revocation list given; revocation is checked by default"], String(truthy));
+        for (const name of ["skipRevocation", "skipRollback"]) {
+            for (const value of [true, false, "yes", 1, undefined]) {
+                const r = await verifyInstaller(dir, key(), { revocationList: "", versionFloor: "0.0.0", [name]: value });
+                assert.equal(r.ok, false, `${name}=${String(value)}`);
+                assert.deepEqual(reasons(r), [`(options): unknown option ${name}; key revocation and anti-rollback are mandatory and cannot be turned off`], `${name}=${String(value)}`);
+            }
         }
+        // The old opt-out shape (a revoked key and an impossible floor, both "skipped") is refused.
+        const old = await verifyInstaller(dir, key(), { skipRevocation: true, revocationList: kid, skipRollback: true, versionFloor: "9.9.9" });
+        assert.equal(old.ok, false);
+        assert.match(reasons(old)[0], /^\(options\): unknown option skip/);
+        assert.equal(Object.hasOwn(old, "skipped"), false);
     });
 
-    it("a refusal of the artefact itself still lists the opt-outs in skipped", async () => {
+    it("any unknown option, or options that are not an object, is refused before the artefact is read", async () => {
         const dir = await fresh();
+        for (const name of ["insecure", "skip", "revocationlist", "noRollback"]) {
+            const r = await verifyInstaller(dir, key(), { revocationList: "", versionFloor: "0.0.0", [name]: true });
+            assert.deepEqual(reasons(r), [`(options): unknown option ${name}; key revocation and anti-rollback are mandatory and cannot be turned off`], name);
+        }
+        for (const opts of [null, "x", 1]) {
+            const r = await verifyInstaller(dir, key(), opts);
+            assert.deepEqual(reasons(r), ["(options): options is not an object"], String(opts));
+        }
+        assert.deepEqual(OPTIONS, ["revocationList", "versionFloor"]);
+    });
+
+    it("the result carries no skipped list: nothing is ever skipped", async () => {
+        const dir = await fresh();
+        const ok = await verifyInstaller(dir, key(), OPTS);
+        assert.equal(ok.ok, true, JSON.stringify(ok.problems));
+        assert.deepEqual(Object.keys(ok).sort(), ["manifest", "ok", "problems"]);
         unlinkSync(join(dir, "manifest.sig"));
-        const r = await verifyInstaller(dir, key(), { skipRevocation: true, skipRollback: true });
-        assert.equal(r.ok, false);
-        assert.deepEqual(r.skipped, ["revocation", "rollback"]);
+        const bad = await verifyInstaller(dir, key(), OPTS);
+        assert.deepEqual(Object.keys(bad).sort(), ["ok", "problems"]);
     });
 
     it("compareVersions and isVersion", () => {

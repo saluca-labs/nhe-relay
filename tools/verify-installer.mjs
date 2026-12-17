@@ -6,10 +6,10 @@
 //
 // Usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem>
 //        --revoked-keys <file> --version-floor <ver>
-//        [--insecure-skip-revocation] [--insecure-skip-rollback]
 //   exit 0  every check holds
 //   exit 1  refused; one line per problem, each naming the file
-//   exit 2  usage error (no directory, no trusted key, a key that is not Ed25519)
+//   exit 2  usage error (no directory, no trusted key, a key that is not Ed25519, an unknown or
+//           removed flag)
 //
 // The trusted key always comes from the caller. The artefact never supplies its own key: a
 // bundle that carries the key it was signed with proves nothing.
@@ -21,11 +21,14 @@
 // floor; every file the manifest names exists with the listed size and sha256; no file, link or
 // other entry exists that the manifest does not name.
 //
-// Decided by Cristian 2026-12-10, ruling "On by default (Recommended)": key revocation and
-// anti-rollback ALWAYS run. A missing, unreadable or malformed revocation list, or a missing or
-// malformed version floor, is a refusal (exit 1), never a pass. Skipping either check needs an
-// explicit --insecure-skip-revocation / --insecure-skip-rollback flag, which is warned about on
-// stderr and recorded in the verifier's output (the OK line and the result's `skipped` list).
+// Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out
+// flags (Cristian 2026-12-16, '2 go')." This supersedes the 2026-12-10 "On by default
+// (Recommended)" ruling, which allowed a logged opt-out. Key revocation and anti-rollback ALWAYS
+// run; no flag, environment variable or option turns either off. A missing, unreadable or
+// malformed revocation list, or a missing or malformed version floor, is a refusal (exit 1),
+// never a pass. The removed --insecure-skip-revocation / --insecure-skip-rollback flags are a
+// usage refusal (exit 2) naming the flag, never ignored; any other unknown flag, and any
+// library option other than revocationList and versionFloor, is refused too.
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from "node:fs";
@@ -182,39 +185,40 @@ function manifestProblems(m) {
     return p;
 }
 
+/** The only options verifyInstaller takes. Any other key is refused, so a leftover or misspelled
+ *  option (such as the removed skipRevocation / skipRollback) can never switch a check off. */
+export const OPTIONS = ["revocationList", "versionFloor"];
+
 /**
  * Verify an artefact directory against a trusted public key.
  * @param {string} dir
  * @param {import("node:crypto").KeyObject} trustedKey
- * @param {{ revocationList?: string, versionFloor?: string, skipRevocation?: boolean, skipRollback?: boolean }} [opts]
+ * @param {{ revocationList: string, versionFloor: string }} [opts]
  *   revocationList: the text of the revoked-keys list (an empty string revokes nothing). Required:
  *     absent, not a string, or malformed is a refusal (cannot tell is never a pass).
  *   versionFloor: the lowest version this host accepts (the installed version, or the floor the
  *     consumer pins). Required: absent or not a version is a refusal; a bundle below it is refused.
- *   skipRevocation / skipRollback: explicit, insecure opt-outs (exactly true); listed in `skipped`.
- * @returns {Promise<{ ok: boolean, problems: { path: string, reason: string }[], skipped: string[], manifest?: any }>}
+ *   Any other option is refused: key revocation and anti-rollback are mandatory (Cristian
+ *   2026-12-16, "2 go").
+ * @returns {Promise<{ ok: boolean, problems: { path: string, reason: string }[], manifest?: any }>}
  */
 export async function verifyInstaller(dir, trustedKey, opts = {}) {
-    const skipped = [];
-    const refuse = (path, reason) => ({ ok: false, problems: [{ path, reason }], skipped });
+    const refuse = (path, reason) => ({ ok: false, problems: [{ path, reason }] });
     if (!trustedKey || trustedKey.asymmetricKeyType !== "ed25519") return refuse("(trusted key)", "no trusted ed25519 key given");
 
-    // 0. Policy inputs, on by default (Decided by Cristian 2026-12-10, "On by default
-    //    (Recommended)"): only an explicit opt-out skips a check; anything missing is a refusal.
-    let revoked = null;
-    if (opts.skipRevocation === true) skipped.push("revocation");
-    else {
-        if (typeof opts.revocationList !== "string") return refuse("(revocation list)", "no revocation list given; revocation is checked by default");
-        revoked = parseRevocationList(opts.revocationList);
-        if (revoked === null) return refuse("(revocation list)", "revocation list is malformed or unreadable");
+    // 0. Policy inputs, mandatory and fail closed (Decided by Cristian 2026-12-16: "Security
+    //    checks are mandatory and fail closed; no opt-out flags"). No option skips a check, an
+    //    unknown option is a refusal, and anything missing or malformed is a refusal.
+    if (opts === null || typeof opts !== "object") return refuse("(options)", "options is not an object");
+    for (const k of Object.keys(opts)) {
+        if (!OPTIONS.includes(k)) return refuse("(options)", `unknown option ${k}; key revocation and anti-rollback are mandatory and cannot be turned off`);
     }
-    let floor = null;
-    if (opts.skipRollback === true) skipped.push("rollback");
-    else {
-        if (typeof opts.versionFloor !== "string") return refuse("(version floor)", "no version floor given; anti-rollback is checked by default");
-        if (!isVersion(opts.versionFloor)) return refuse("(version floor)", "version floor is not a valid version string");
-        floor = opts.versionFloor;
-    }
+    if (typeof opts.revocationList !== "string") return refuse("(revocation list)", "no revocation list given; revocation is mandatory");
+    const revoked = parseRevocationList(opts.revocationList);
+    if (revoked === null) return refuse("(revocation list)", "revocation list is malformed or unreadable");
+    if (typeof opts.versionFloor !== "string") return refuse("(version floor)", "no version floor given; anti-rollback is mandatory");
+    if (!isVersion(opts.versionFloor)) return refuse("(version floor)", "version floor is not a valid version string");
+    const floor = opts.versionFloor;
 
     const mPath = join(dir, MANIFEST);
     const sPath = join(dir, SIGNATURE);
@@ -222,7 +226,7 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
     for (const [name, p] of [[MANIFEST, mPath], [SIGNATURE, sPath]]) {
         if (!existsSync(p) || !lstatSync(p).isFile()) missing.push({ path: name, reason: "missing" });
     }
-    if (missing.length) return { ok: false, problems: missing, skipped };
+    if (missing.length) return { ok: false, problems: missing };
 
     // 1. The signature, before anything in the manifest is believed.
     const mBytes = readFileSync(mPath);
@@ -240,20 +244,18 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
         return refuse(MANIFEST, "not valid JSON");
     }
     const shape = manifestProblems(manifest);
-    if (shape.length) return { ok: false, problems: shape, skipped };
+    if (shape.length) return { ok: false, problems: shape };
     if (manifest.key_id !== keyId(trustedKey)) {
         return refuse(MANIFEST, "key_id does not name the trusted key");
     }
 
-    // 3. Key revocation (always, unless explicitly skipped): a listed key is refused.
-    if (revoked !== null && revoked.has(manifest.key_id)) return refuse(MANIFEST, "key is revoked");
+    // 3. Key revocation (always): a listed key is refused.
+    if (revoked.has(manifest.key_id)) return refuse(MANIFEST, "key is revoked");
 
-    // 4. Anti-rollback (always, unless explicitly skipped): a bundle below the floor is refused,
-    //    and so is a bundle whose own version cannot be compared.
-    if (floor !== null) {
-        if (!isVersion(manifest.version)) return refuse(MANIFEST, "manifest version is not a valid version string");
-        if (compareVersions(manifest.version, floor) < 0) return refuse(MANIFEST, `version ${manifest.version} is lower than the floor ${floor}`);
-    }
+    // 4. Anti-rollback (always): a bundle below the floor is refused, and so is a bundle whose
+    //    own version cannot be compared.
+    if (!isVersion(manifest.version)) return refuse(MANIFEST, "manifest version is not a valid version string");
+    if (compareVersions(manifest.version, floor) < 0) return refuse(MANIFEST, `version ${manifest.version} is lower than the floor ${floor}`);
 
     // 5. What is on disk against what the manifest lists.
     const problems = [];
@@ -280,7 +282,7 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
         }
         if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: "sha256 differs from manifest" });
     }
-    return { ok: problems.length === 0, problems, skipped, manifest };
+    return { ok: problems.length === 0, problems, manifest };
 }
 
 /** The value after a flag, or null when there is none: end of the arguments, an empty or
@@ -291,22 +293,24 @@ function flagValue(args) {
     return args.shift();
 }
 
-/** The explicit, insecure opt-outs: flag -> the check it skips (as named in `skipped`). */
-export const INSECURE_FLAGS = { "--insecure-skip-revocation": "revocation", "--insecure-skip-rollback": "rollback" };
+/** The opt-out flags removed 2026-12-16 (Cristian, "2 go": security checks are mandatory and fail
+ *  closed; no opt-out flags). Given, either is a usage refusal naming it, never ignored. */
+export const REMOVED_FLAGS = ["--insecure-skip-revocation", "--insecure-skip-rollback"];
 
-/** CLI. Returns the exit code; prints one line per problem on log, opt-out warnings on warn. */
-export async function main(argv, log = console.log, warn = console.error) {
+/** CLI. Returns the exit code; prints one line per problem on log. */
+export async function main(argv, log = console.log) {
     const args = [...argv];
     let dir = null;
     let pub = null;
     let versionFloor = undefined;
     let revokedKeysPath = undefined;
-    const skip = new Set();
     while (args.length) {
         const a = args.shift();
         if (a === "--pubkey") pub = flagValue(args);
-        else if (Object.hasOwn(INSECURE_FLAGS, a)) skip.add(INSECURE_FLAGS[a]);
-        else if (a === "--version-floor" || a === "--revoked-keys") {
+        else if (REMOVED_FLAGS.includes(a)) {
+            log(`usage: ${a} was removed: key revocation and anti-rollback are mandatory and cannot be turned off`);
+            return 2;
+        } else if (a === "--version-floor" || a === "--revoked-keys") {
             const v = flagValue(args);
             if (v === null) {
                 log(`usage: ${a} needs a value; the check always runs and a flag without a value is never a skip`);
@@ -321,11 +325,7 @@ export async function main(argv, log = console.log, warn = console.error) {
         }
     }
     if (!dir || !pub) {
-        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem> --revoked-keys <file> --version-floor <ver> [--insecure-skip-revocation] [--insecure-skip-rollback]");
-        return 2;
-    }
-    if ((skip.has("revocation") && revokedKeysPath !== undefined) || (skip.has("rollback") && versionFloor !== undefined)) {
-        log("usage: an --insecure-skip-* flag was given together with the input of the check it skips; give one or the other");
+        log("usage: node tools/verify-installer.mjs <artefact-dir> --pubkey <public-key.pem> --revoked-keys <file> --version-floor <ver>");
         return 2;
     }
     let key;
@@ -339,7 +339,7 @@ export async function main(argv, log = console.log, warn = console.error) {
         log(`REFUSED ${dir}: not a directory`);
         return 1;
     }
-    const opts = { versionFloor, skipRevocation: skip.has("revocation"), skipRollback: skip.has("rollback") };
+    const opts = { versionFloor };
     if (revokedKeysPath !== undefined) {
         try {
             opts.revocationList = readFileSync(revokedKeysPath, "utf8");
@@ -348,16 +348,12 @@ export async function main(argv, log = console.log, warn = console.error) {
             return 1;
         }
     }
-    for (const [flag, check] of Object.entries(INSECURE_FLAGS)) {
-        if (skip.has(check)) warn(`WARNING: INSECURE: ${flag} given: the ${check} check is NOT run on this artefact`);
-    }
     const r = await verifyInstaller(resolve(dir), key, opts);
-    const note = r.skipped.length ? ` [INSECURE: skipped by explicit opt-out: ${r.skipped.join(", ")}]` : "";
     if (!r.ok) {
-        for (const p of r.problems) log(`REFUSED ${p.path}: ${p.reason}${note}`);
+        for (const p of r.problems) log(`REFUSED ${p.path}: ${p.reason}`);
         return 1;
     }
-    log(`OK ${r.manifest.name} ${r.manifest.version}: ${r.manifest.files.length} files verified, signature by key ${r.manifest.key_id}${note}`);
+    log(`OK ${r.manifest.name} ${r.manifest.version}: ${r.manifest.files.length} files verified, signature by key ${r.manifest.key_id}`);
     return 0;
 }
 
