@@ -89,4 +89,6 @@ starts. Key revocation and anti-rollback are mandatory and always run (`--revoke
 `--version-floor` are required; there is no opt-out flag, environment variable or option).
 Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out
 flags (Cristian 2026-12-16, '2 go')." This supersedes the 2026-12-10 "On by default
-(Recommended)" ruling, which allowed a logged opt-out. Installing needs no network. See [docs/installer-t1.00a.md](docs/installer-t1.00a.md).
+(Recommended)" ruling, which allowed a logged opt-out. The build records the source commit it is
+given (`--source-commit <40-hex commit>`, required; it never reads git) and refuses without one.
+Installing needs no network. See [docs/installer-t1.00a.md](docs/installer-t1.00a.md).

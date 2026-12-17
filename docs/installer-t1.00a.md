@@ -26,12 +26,16 @@ builtin (including `require()`, `createRequire()` and same-line imports).
 ## Build
 
 ```bash
-node tools/build-installer.mjs --key <ed25519-private.pem> [--out <dir>] [--image-tar <file>]...
+node tools/build-installer.mjs --key <ed25519-private.pem> --source-commit <40-hex commit> [--out <dir>] [--image-tar <file>]...
 ```
 
 Default output: `dist/nhe-relay-<version>/` (ignored by git). Fail closed:
 
 - no `--key`, or a key that is not Ed25519: exit non-zero, nothing written;
+- no `--source-commit`, or one that is not a 40-character lowercase hex commit id: exit 1,
+  nothing written. The build never reads git: the commit is an input (for example
+  `--source-commit $(git rev-parse HEAD)`), stamped into `manifest.json` as `source_commit`,
+  so the build and its tests behave the same in a tree with no `.git`;
 - an import that would need the network: exit non-zero, nothing written;
 - an output that already exists: refused, the existing one untouched;
 - any failure after the output was created (a copy, the signing, the self-check): the output
@@ -157,7 +161,7 @@ openssl pkey -in release.key.pem -pubout -out release.pub.pem
 
 `test/installer.test.js` (65 tests) and `test/guard-mutations.test.js`
 (12 tests), both run by `node --test`. Each guard below was removed in turn
-(tools/guard-mutations.mjs, entries `installer I1` to `I50`; I41, I42 and I45 retired with the
+(tools/guard-mutations.mjs, entries `installer I1` to `I51`; I41, I42 and I45 retired with the
 opt-out on 2026-12-16) and the named tests went red, then green again with the guard restored:
 
 | Fault | Red test(s) |
@@ -194,7 +198,7 @@ opt-out on 2026-12-16) and the named tests went red, then green again with the g
 | I30 an empty or flag-like value is taken as the value | the same tests, and a blank `--version-floor` |
 | I31 an unreadable revoked-keys list is skipped | `--revoked-keys` unreadable (no such file, or a directory) |
 | I32 a non-numeric version segment is read as 0 (`isVersion` always true) | `--version-floor` not a version; a version floor that is not a version; compareVersions and isVersion |
-| I33 source_commit not recorded as the git HEAD | manifest source_commit is the repository HEAD; sourceCommit (with a stand-in for git, so it is red even where git is absent). Since 2026-12-16 the first test also fails when source_commit is missing or null (before, without git, it compared null to null and passed) |
+| I33 the source_commit check removed (missing, null or malformed accepted) | build refuses with no source_commit, a null one, or one that is not a 40-hex commit id |
 | I37 a missing revocation list skips revocation | no revocation list (CLI); no options at all; a revocation list that is not a string; no environment variable turns a check off |
 | I38 a missing version floor skips anti-rollback | no version floor (CLI); a list but no version floor |
 | I39 a malformed version floor accepted | `--version-floor` not a version; a version floor that is not a version |
@@ -426,17 +430,50 @@ $ ... --revoked-keys <work>/none.txt --version-floor 0.1.0 --insecure-skip-rollb
 usage: --insecure-skip-rollback was removed: key revocation and anti-rollback are mandatory and cannot be turned off     (exit 2)
 ```
 
+## Evidence: source_commit is a build input, not read from git (2026-12-16, later round)
+
+Corrects the `source_commit` part of the section above (the S1 fault and its test): that test
+read `git rev-parse HEAD` at test time, so in the runner's test copy, which has no `.git`, it
+failed on unchanged code. Now the build takes the commit as an explicit input
+(`--source-commit`, or `sourceCommit` in `buildInstaller`), stamps it into the manifest, and
+refuses when it is missing, null or not a 40-character lowercase hex commit id. The git helper
+`sourceCommit` is removed; nothing in the build or its tests runs git.
+
+Tests (fixture value `0123456789abcdef0123456789abcdef01234567`), each red on a planted fault
+against `test/installer.test.js`, then green with it reverted:
+
+```
+I33 the source_commit check removed (if (false))   red: build refuses with no source_commit, a null one, or one that is not a 40-hex commit id
+I51 source_commit: null written instead of input   red: manifest source_commit is exactly the commit given to the build (no git read)
+```
+
+Full `node --test`: 616 of 616 in the worktree, and 616 of 616 in a copy of the tree with no
+`.git` (where `git rev-parse HEAD` exits 128). A build with a throwaway key (private half deleted
+right after; its 56 file entries equal the committed `docs/evidence/t1.00a-manifest.json`):
+
+```
+$ node tools/build-installer.mjs --key <work>/e.key.pem --out <work>/nosc
+FAILED: no valid source commit (null): give --source-commit <40-hex commit id>; refusing to build an artefact without provenance (nothing written)   (exit 1)
+$ node tools/build-installer.mjs --key <work>/e.key.pem --source-commit abc1234 --out <work>/short
+FAILED: no valid source commit ("abc1234"): give --source-commit <40-hex commit id>; refusing to build an artefact without provenance (nothing written)   (exit 1)
+$ node tools/build-installer.mjs --key <work>/e.key.pem --source-commit 28c6578a5c0a688b6bd3ee20577ec2f548c25e89 --out <work>/nhe-relay-0.1.0
+BUILT nhe-relay 0.1.0 at <work>\nhe-relay-0.1.0: 56 files, signed by key 1521deb31fb43a7b064b0cb2ce0ce9ee94b1135d19e37adcb30e8eb260e8266a   (exit 0)
+$ # manifest.json: "source_commit": "28c6578a5c0a688b6bd3ee20577ec2f548c25e89"
+$ node tools/verify-installer.mjs <work>/nhe-relay-0.1.0 --pubkey <work>/e.pub.pem --revoked-keys <work>/none.txt --version-floor 0.1.0
+OK nhe-relay 0.1.0: 56 files verified, signature by key 1521deb31fb43a7b064b0cb2ce0ce9ee94b1135d19e37adcb30e8eb260e8266a   (exit 0)
+```
 ## How to re-check
 
 ```bash
 node --test test/installer.test.js test/guard-mutations.test.js   # all pass
 node --test                                                       # the task's test command
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I50 included
+# the same in a copy of the tree without .git: it must also pass
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I51 included
 # on this branch, build with your own throwaway key:
-node tools/build-installer.mjs --key <your.key.pem> --out <dir>
+node tools/build-installer.mjs --key <your.key.pem> --source-commit $(git rev-parse HEAD) --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem> --revoked-keys <empty-file> --version-floor 0.1.0
 # every path, bytes and sha256 in <dir>/manifest.json equals docs/evidence/t1.00a-manifest.json
-# (only key_id differs); the committed signature verifies over the committed manifest:
+# (only key_id and source_commit differ); the committed signature verifies over the committed manifest:
 node -e "const c=require('crypto'),f=require('fs');console.log(c.verify(null,f.readFileSync('docs/evidence/t1.00a-manifest.json'),c.createPublicKey(f.readFileSync('docs/evidence/t1.00a-ephemeral.pub.pem')),Buffer.from(f.readFileSync('docs/evidence/t1.00a-manifest.sig','utf8').trim(),'base64')))"
 ```
 
