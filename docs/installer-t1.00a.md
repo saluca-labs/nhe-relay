@@ -46,24 +46,31 @@ reports `BUILT`.
 ```bash
 node tools/verify-installer.mjs <artefact-dir> --pubkey <trusted-public.pem>
                         --revoked-keys <file> --version-floor <ver>
-                        [--insecure-skip-revocation] [--insecure-skip-rollback]
 ```
 
 Exit 0: every check holds. Exit 1: refused, one `REFUSED <path>: <reason>` line per problem.
 Exit 2: usage (no directory, no trusted key, a key that is not Ed25519, `--revoked-keys` /
-`--version-floor` given with no value, or an opt-out given together with the input it skips).
+`--version-floor` given with no value, an unknown flag, or one of the removed
+`--insecure-skip-*` flags).
 
-**Decided by Cristian 2026-12-10, ruling "On by default (Recommended)": revocation and
-anti-rollback ALWAYS run.** This replaces the 2026-12-09 coordinator rule (optional inputs,
-enforced whenever supplied). No opt-out flag means the check runs. A missing, unreadable or
-malformed revocation list, or a missing or malformed version floor, is a refusal (exit 1), never
-a pass. Skipping a check needs an explicit opt-out flag, `--insecure-skip-revocation` or
-`--insecure-skip-rollback`, which is warned about on stderr
-(`WARNING: INSECURE: <flag> given: the <check> check is NOT run on this artefact`) and recorded
-in the verifier's output: the `OK` or `REFUSED` lines end with
-`[INSECURE: skipped by explicit opt-out: <checks>]`, and the library result lists the skipped
-checks in `skipped`. The same rule holds in the library (`verifyInstaller`): `revocationList`
-and `versionFloor` are required unless `skipRevocation` / `skipRollback` is exactly `true`.
+**Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out
+flags (Cristian 2026-12-16, '2 go')."** This supersedes the 2026-12-10 ruling "On by default
+(Recommended)", which allowed a logged opt-out, and the 2026-12-09 coordinator rule before it
+(optional inputs). Key revocation and anti-rollback ALWAYS run, and nothing turns them off: no
+flag, no environment variable (the verifier reads none), no library option.
+
+- A missing, unreadable or malformed revocation list, or a missing or malformed version floor,
+  is a refusal (exit 1), never a pass.
+- The former opt-out flags `--insecure-skip-revocation` and `--insecure-skip-rollback` are
+  removed. Given, either is a usage refusal (exit 2) naming the flag
+  (`usage: <flag> was removed: key revocation and anti-rollback are mandatory and cannot be
+  turned off`), even together with a valid list and floor; never ignored. Any other unknown
+  flag is a usage refusal too.
+- In the library (`verifyInstaller`), `revocationList` and `versionFloor` are required and are
+  the only options (`OPTIONS`). Any other option, including the former `skipRevocation` /
+  `skipRollback` with any value, is refused as `(options): unknown option <name>; ...`, and
+  options that are not an object as `(options): options is not an object`. The result no longer
+  has a `skipped` list: nothing is ever skipped.
 
 `--version-floor <ver>`: anti-rollback. The lowest version this host accepts: the version
 recorded as installed, or, on a first install, the floor the consumer pins in its bundle. A
@@ -103,8 +110,8 @@ Refused, each naming the file:
 | the manifest names its own `manifest.json` or `manifest.sig` | `<path>: manifest names its own control file` |
 | a manifest path with a Windows reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) | `<path>: unsafe or malformed path in manifest` |
 | a manifest path with a trailing dot (Windows strips it) | `<path>: unsafe or malformed path in manifest` |
-| no revoked-keys list and no `--insecure-skip-revocation` | `(revocation list): no revocation list given; revocation is checked by default` |
-| no version floor and no `--insecure-skip-rollback` | `(version floor): no version floor given; anti-rollback is checked by default` |
+| no revoked-keys list | `(revocation list): no revocation list given; revocation is mandatory` |
+| no version floor | `(version floor): no version floor given; anti-rollback is mandatory` |
 | a bundle whose version is lower than the floor | `manifest.json: version ... is lower than the floor ...` |
 | a bundle signed by a key listed in the revoked-keys file | `manifest.json: key is revoked` |
 | a revoked-keys file that cannot be read (missing, a directory) | `(revocation list): revoked-keys list cannot be read: <file> (<code>)` |
@@ -112,7 +119,9 @@ Refused, each naming the file:
 | a version floor that is not dot-separated digits | `(version floor): version floor is not a valid version string` |
 | a signed manifest whose version is not dot-separated digits | `manifest.json: manifest version is not a valid version string` |
 | `--version-floor` or `--revoked-keys` with no value, an empty value, or a flag as value | `usage: <flag> needs a value ...` (exit 2) |
-| an `--insecure-skip-*` flag together with the input of the check it skips | `usage: an --insecure-skip-* flag was given together with ...` (exit 2) |
+| a removed `--insecure-skip-revocation` or `--insecure-skip-rollback` flag, with or without the inputs | `usage: <flag> was removed: key revocation and anti-rollback are mandatory and cannot be turned off` (exit 2) |
+| a library option other than `revocationList` / `versionFloor` (`skipRevocation`, `skipRollback`, any other) | `(options): unknown option <name>; key revocation and anti-rollback are mandatory and cannot be turned off` |
+| library options that are not an object (`null`, a string) | `(options): options is not an object` |
 
 ## How T1.02 consumes it
 
@@ -124,8 +133,8 @@ Refused, each naming the file:
    checks proves nothing), or an equivalent check of the same manifest format, with the release
    public key pinned in the bundle's own trust anchor, the bundle's revoked-keys list
    (`--revoked-keys`), and the version floor (`--version-floor`: the installed version, or the
-   floor pinned in the bundle on a first install). No `--insecure-skip-*` flag in production.
-   Exit non-zero: stop, start nothing.
+   floor pinned in the bundle on a first install). Both are mandatory: there is no opt-out
+   (Cristian 2026-12-16). Exit non-zero: stop, start nothing.
 3. Start with `node host/server.js` from the verified directory, or `docker load -i` the
    verified image tar.
 
@@ -148,8 +157,8 @@ openssl pkey -in release.key.pem -pubout -out release.pub.pem
 
 `test/installer.test.js` (65 tests) and `test/guard-mutations.test.js`
 (12 tests), both run by `node --test`. Each guard below was removed in turn
-(tools/guard-mutations.mjs, entries `installer I1` to `I45`) and the named tests went red, then
-green again with the guard restored:
+(tools/guard-mutations.mjs, entries `installer I1` to `I50`; I41, I42 and I45 retired with the
+opt-out on 2026-12-16) and the named tests went red, then green again with the guard restored:
 
 | Fault | Red test(s) |
 |---|---|
@@ -185,16 +194,18 @@ green again with the guard restored:
 | I30 an empty or flag-like value is taken as the value | the same tests, and a blank `--version-floor` |
 | I31 an unreadable revoked-keys list is skipped | `--revoked-keys` unreadable (no such file, or a directory) |
 | I32 a non-numeric version segment is read as 0 (`isVersion` always true) | `--version-floor` not a version; a version floor that is not a version; compareVersions and isVersion |
-| I33 source_commit not recorded as the git HEAD | manifest source_commit is the repository HEAD; sourceCommit (with a stand-in for git, so it is red even where git is absent) |
-| I37 no revocation list skips revocation (the old optional rule, Cristian's ruling reverted) | no flags + no revocation list; no options at all; a revocation list that is not a string; explicit opt-outs (exactly true) |
-| I38 no version floor skips anti-rollback (the old optional rule, Cristian's ruling reverted) | no flags + no version floor; a list but no version floor |
+| I33 source_commit not recorded as the git HEAD | manifest source_commit is the repository HEAD; sourceCommit (with a stand-in for git, so it is red even where git is absent). Since 2026-12-16 the first test also fails when source_commit is missing or null (before, without git, it compared null to null and passed) |
+| I37 a missing revocation list skips revocation | no revocation list (CLI); no options at all; a revocation list that is not a string; no environment variable turns a check off |
+| I38 a missing version floor skips anti-rollback | no version floor (CLI); a list but no version floor |
 | I39 a malformed version floor accepted | `--version-floor` not a version; a version floor that is not a version |
 | I40 a manifest version that is not a version accepted | a signed manifest whose own version is not a version |
-| I41 an insecure opt-out not warned on stderr | the four opt-out tests (`--insecure-skip-revocation`, `--insecure-skip-rollback`, both, in process) |
-| I42 an insecure opt-out not recorded in the output | the same four tests |
 | I43 a non-literal `import()` or `require()` accepted by the build (the fix reverted) | a load whose specifier is not a string literal |
 | I44 a non-literal call of a createRequire variable accepted | the same test; nonLiteralLoad names the call |
-| I45 an opt-out given with the input it skips accepted | an opt-out together with the input it skips: exit 2 |
+| I46 the removed `skipRevocation` option accepted again | removed opt-outs skipRevocation / skipRollback (any value): refused |
+| I47 the removed `skipRollback` option accepted again | the same test |
+| I48 the removed `--insecure-skip-*` flags silently ignored | removed flags: usage refusal naming the flag; both removed flags together; in process: a removed flag returns exactly 2 |
+| I49 `--insecure-skip-rollback` no longer named as removed | the same three tests |
+| I50 options that are not an object accepted | any unknown option, or options that are not an object, is refused |
 
 The runner itself (`tools/guard-mutations.mjs`) is now a set of exported functions with its file
 and process access passed in, tested by `test/guard-mutations.test.js` with fakes (no nested test
@@ -310,7 +321,10 @@ verify-installer.mjs:296 return 3 (and return 1)    -> red: verify CLI: an unkno
 With the faults reverted: `node --test test/installer.test.js` 54 of 54, the full `node --test`
 567 of 567, and the guard runner on I33-I36 against the full suite: all four killed.
 
-## Evidence: on by default, non-literal loads refused, runner tested (2026-12-10)
+## Evidence: on by default, non-literal loads refused, runner tested (2026-12-10, opt-out superseded)
+
+Superseded in part on 2026-12-16: the `--insecure-skip-*` opt-out shown below was removed by
+Cristian's decision (see the next section); kept as the record of that run.
 
 The gate run on a55821b still failed C5: every mutant it tried in `tools/guard-mutations.mjs`
 survived, because no test ran the runner's loop (the file is in the change, so its loop is
@@ -357,12 +371,67 @@ usage: an --insecure-skip-* flag was given together with the input of the check 
 
 Full `node --test` (the task's test command) with the fixes: 616 tests, 616 pass, 0 fail, exit 0. `node --test test/installer.test.js`: 65 of 65; `node --test test/guard-mutations.test.js`: 12 of 12.
 
+## Evidence: revocation and anti-rollback mandatory, no opt-out (2026-12-16)
+
+Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out flags
+(Cristian 2026-12-16, '2 go')." The security review of PR #18 at 813e3f4 raised the opt-out as a
+DESIGN-CHOICE; this is the decision on it. Changes: `INSECURE_FLAGS`, `skipRevocation`,
+`skipRollback`, the stderr warning and the `skipped` list are removed from
+`tools/verify-installer.mjs`; the old flags are a usage refusal; the library refuses any option
+but `revocationList` and `versionFloor`; the `source_commit` test fails on a missing or null
+value.
+
+Planted faults, each run against `test/installer.test.js` and shown red, then green with the
+fault reverted (the opt-out re-added is the fault):
+
+```
+I37 a missing list skips revocation              red: 4 tests
+I38 a missing floor skips anti-rollback          red: 2 tests
+I46 skipRevocation option accepted again         red: removed opt-outs skipRevocation / skipRollback
+I47 skipRollback option accepted again           red: the same test
+I48 --insecure-skip-* silently ignored           red: 3 CLI tests
+I49 --insecure-skip-rollback not named removed   red: 3 CLI tests
+I50 options not an object accepted               red: any unknown option ... is refused
+R1  skipRevocation: true re-added as a real skip red: removed opt-outs ... (library)
+R2  skipRollback: true re-added as a real skip   red: the same test
+C1  --insecure-skip-revocation re-added (empty list) red: 2 CLI tests
+C2  --insecure-skip-rollback re-added (floor 0)  red: 3 CLI tests
+S1  build records source_commit null             red: manifest source_commit is the repository HEAD; sourceCommit
+I27, I33 (guard text updated)                    red: 2 tests each
+```
+
+A fresh build with a new throwaway key (private half deleted right after the build) from
+813e3f4 plus this change; its 56 file entries (path, bytes, sha256) equal the committed
+`docs/evidence/t1.00a-manifest.json` (`tools/` is not shipped, so the change does not alter the
+artefact):
+
+```
+$ node tools/build-installer.mjs --key <work>/e.key.pem --out <work>/nhe-relay-0.1.0
+BUILT nhe-relay 0.1.0 at <work>\nhe-relay-0.1.0: 56 files, signed by key 1ec7015ce29b54224739ccf3f321a4f96ba61b699647c47d5650e6fb07bffef4
+$ node tools/verify-installer.mjs <work>/nhe-relay-0.1.0 --pubkey <work>/e.pub.pem --revoked-keys <work>/none.txt --version-floor 0.1.0
+OK nhe-relay 0.1.0: 56 files verified, signature by key 1ec7015ce29b54224739ccf3f321a4f96ba61b699647c47d5650e6fb07bffef4   (exit 0)
+$ ... (no --revoked-keys, no --version-floor)
+REFUSED (revocation list): no revocation list given; revocation is mandatory   (exit 1)
+$ ... --revoked-keys <work>/none.txt   (no --version-floor)
+REFUSED (version floor): no version floor given; anti-rollback is mandatory    (exit 1)
+$ ... --revoked-keys <work>/revoked.txt --version-floor 0.1.0   # lists this key id
+REFUSED manifest.json: key is revoked                                          (exit 1)
+$ ... --revoked-keys <work>/none.txt --version-floor 0.2.0      # a downgrade
+REFUSED manifest.json: version 0.1.0 is lower than the floor 0.2.0             (exit 1)
+$ ... --insecure-skip-revocation --version-floor 0.1.0
+usage: --insecure-skip-revocation was removed: key revocation and anti-rollback are mandatory and cannot be turned off   (exit 2)
+$ ... --insecure-skip-rollback --revoked-keys <work>/none.txt
+usage: --insecure-skip-rollback was removed: key revocation and anti-rollback are mandatory and cannot be turned off     (exit 2)
+$ ... --revoked-keys <work>/none.txt --version-floor 0.1.0 --insecure-skip-rollback
+usage: --insecure-skip-rollback was removed: key revocation and anti-rollback are mandatory and cannot be turned off     (exit 2)
+```
+
 ## How to re-check
 
 ```bash
 node --test test/installer.test.js test/guard-mutations.test.js   # all pass
 node --test                                                       # the task's test command
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I45 included
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I50 included
 # on this branch, build with your own throwaway key:
 node tools/build-installer.mjs --key <your.key.pem> --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem> --revoked-keys <empty-file> --version-floor 0.1.0
