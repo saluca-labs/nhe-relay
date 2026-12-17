@@ -4,7 +4,7 @@
 // Builds the offline, signed installer artefact of the self-hosted relay (host/server.js), the
 // artefact T1.02's install bundle (tiresias-zt) consumes as is.
 //
-// Usage: node tools/build-installer.mjs --key <ed25519-private.pem> [--out <dir>] [--image-tar <file>]...
+// Usage: node tools/build-installer.mjs --key <ed25519-private.pem> --source-commit <40-hex commit> [--out <dir>] [--image-tar <file>]...
 //
 // The artefact is a directory:
 //   host/, src/, relay.config.js, personas/, knowledge/   every module host/server.js reaches
@@ -27,7 +27,6 @@
 import { createPrivateKey, createPublicKey, sign as edSign } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, rmSync, lstatSync } from "node:fs";
 import { basename, dirname, join, normalize, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MANIFEST, SIGNATURE, SCHEMA, keyId, sha256File, verifyInstaller, isSafePath } from "./verify-installer.mjs";
 
@@ -113,24 +112,28 @@ export function loadPrivateKey(pem) {
     return key;
 }
 
-/** The git HEAD of root, or null when it cannot be read. run is execFileSync, replaceable in tests
- *  so the result is checked even where git is absent. */
-export function sourceCommit(root, run = execFileSync) {
-    try {
-        return run("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-        return null;
+/** A full git commit id: exactly 40 lowercase hex characters (what `git rev-parse HEAD` prints). */
+export const COMMIT_ID = /^[0-9a-f]{40}$/;
+
+/** The source commit as given to the build, or a throw when it is missing, null or not a 40-hex
+ *  commit id. The build never reads git itself: the commit is an explicit input, so the manifest
+ *  records what the caller built from and the build behaves the same with or without a .git. */
+export function checkSourceCommit(value) {
+    if (typeof value !== "string" || !COMMIT_ID.test(value)) {
+        throw new Error(`no valid source commit (${JSON.stringify(value ?? null)}): give --source-commit <40-hex commit id>; refusing to build an artefact without provenance`);
     }
+    return value;
 }
 
 /**
  * Build the artefact into out (which must not exist yet).
- * @param {{ keyPem: string, out: string, imageTars?: string[], root?: string }} opts
+ * @param {{ keyPem: string, sourceCommit: string, out: string, imageTars?: string[], root?: string }} opts
  * @returns {Promise<{ out: string, manifest: any }>}
  */
-export async function buildInstaller({ keyPem, out, imageTars = [], root = ROOT }) {
+export async function buildInstaller({ keyPem, sourceCommit, out, imageTars = [], root = ROOT }) {
     if (typeof keyPem !== "string" || keyPem.length === 0) throw new Error("no signing key: refusing to build an unsigned artefact");
     const priv = loadPrivateKey(keyPem);
+    const commit = checkSourceCommit(sourceCommit);
     const pub = createPublicKey(priv);
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
     const files = [...new Set([...collectModules(ENTRY, root), ...EXTRA_FILES])].sort();
@@ -161,7 +164,7 @@ export async function buildInstaller({ keyPem, out, imageTars = [], root = ROOT 
             schema: SCHEMA,
             name: pkg.name,
             version: pkg.version,
-            source_commit: sourceCommit(root),
+            source_commit: commit,
             entry: ENTRY,
             run: "node host/server.js",
             node: pkg.engines?.node ?? ">=20",
@@ -190,11 +193,13 @@ export async function buildInstaller({ keyPem, out, imageTars = [], root = ROOT 
 export async function main(argv, log = console.log) {
     const args = [...argv];
     let keyPath = null;
+    let commit = null;
     let out = null;
     const imageTars = [];
     while (args.length) {
         const a = args.shift();
         if (a === "--key") keyPath = args.shift() ?? null;
+        else if (a === "--source-commit") commit = args.shift() ?? null;
         else if (a === "--out") out = args.shift() ?? null;
         else if (a === "--image-tar") imageTars.push(args.shift() ?? "");
         else {
@@ -203,13 +208,13 @@ export async function main(argv, log = console.log) {
         }
     }
     if (!keyPath) {
-        log("usage: node tools/build-installer.mjs --key <ed25519-private.pem> [--out <dir>] [--image-tar <file>]...  (no key: no artefact)");
+        log("usage: node tools/build-installer.mjs --key <ed25519-private.pem> --source-commit <40-hex commit> [--out <dir>] [--image-tar <file>]...  (no key: no artefact)");
         return 2;
     }
     const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
     const target = resolve(out ?? join(ROOT, "dist", `${pkg.name}-${pkg.version}`));
     try {
-        const { manifest } = await buildInstaller({ keyPem: readFileSync(keyPath, "utf8"), out: target, imageTars });
+        const { manifest } = await buildInstaller({ keyPem: readFileSync(keyPath, "utf8"), sourceCommit: commit, out: target, imageTars });
         log(`BUILT ${manifest.name} ${manifest.version} at ${target}: ${manifest.files.length} files, signed by key ${manifest.key_id}`);
         return 0;
     } catch (e) {

@@ -14,12 +14,15 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { buildInstaller, collectModules, nonLiteralLoad, sourceCommit, main as buildMain } from "../tools/build-installer.mjs";
+import { buildInstaller, collectModules, nonLiteralLoad, checkSourceCommit, main as buildMain } from "../tools/build-installer.mjs";
 import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, OPTIONS, main as verifyMain } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
 const BUILD = join(ROOT, "tools", "build-installer.mjs");
+// A fixed source commit for every build in this file: the build takes it as an input and never
+// reads git, so these tests pass the same in a copy of the tree with no .git.
+const SC = "0123456789abcdef0123456789abcdef01234567";
 
 function keys() {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -51,7 +54,7 @@ async function fresh(opts = {}) {
     const dir = join(work, `a${n++}`);
     const tar = join(work, `nhe-relay-image-${n}.tar`);
     writeFileSync(tar, Buffer.from("not a real image, but hashed and signed like one\n".repeat(64)));
-    await buildInstaller({ keyPem: opts.keyPem ?? K.priv, out: dir, imageTars: [tar], ...opts.extra });
+    await buildInstaller({ keyPem: opts.keyPem ?? K.priv, sourceCommit: SC, out: dir, imageTars: [tar], ...opts.extra });
     return dir;
 }
 
@@ -277,7 +280,7 @@ describe("build-installer and verify-installer: CLI exit codes and provenance", 
         writeFileSync(keyPath, K.priv);
         const out = join(work, "build-cli-out");
         const lines = [];
-        const code = await buildMain(["--key", keyPath, "--out", out], (l) => lines.push(l));
+        const code = await buildMain(["--key", keyPath, "--source-commit", SC, "--out", out], (l) => lines.push(l));
         assert.equal(code, 0, lines.join("\n"));
         assert.match(lines.join("\n"), /^BUILT nhe-relay /m);
         assert.equal(existsSync(join(out, "manifest.json")), true);
@@ -299,32 +302,43 @@ describe("build-installer and verify-installer: CLI exit codes and provenance", 
         const out = join(work, "build-cli-exists");
         mkdirSync(out);
         const lines = [];
-        const code = await buildMain(["--key", keyPath, "--out", out], (l) => lines.push(l));
+        const code = await buildMain(["--key", keyPath, "--source-commit", SC, "--out", out], (l) => lines.push(l));
         assert.equal(code, 1, lines.join("\n"));
         assert.match(lines.join("\n"), /^FAILED: output already exists/m);
     });
 
-    it("manifest source_commit is the repository HEAD the artefact was built from", async () => {
+    it("manifest source_commit is exactly the commit given to the build (no git read)", async () => {
         const dir = await fresh();
         const m = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
-        const g = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
-        // A missing or null source_commit fails: without git both sides were null and the
-        // comparison passed while proving nothing.
-        assert.equal(typeof m.source_commit, "string", `source_commit is ${JSON.stringify(m.source_commit)}`);
-        assert.match(m.source_commit, /^[0-9a-f]{40,64}$/);
-        assert.equal(g.status, 0, `git rev-parse HEAD failed: ${g.stderr ?? g.error}`);
-        assert.equal(m.source_commit, g.stdout.trim());
+        assert.strictEqual(m.source_commit, SC);
+        // The CLI flag carries it through the same way.
+        const keyPath = join(work, "build-cli-sc.key.pem");
+        writeFileSync(keyPath, K.priv);
+        const out = join(work, "build-cli-sc");
+        const other = "fedcba9876543210fedcba9876543210fedcba98";
+        assert.equal(await buildMain(["--key", keyPath, "--source-commit", other, "--out", out], () => {}), 0);
+        assert.strictEqual(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")).source_commit, other);
     });
 
-    it("sourceCommit: the trimmed git output, or null when git fails (checked without needing git)", () => {
-        const calls = [];
-        const head = sourceCommit("/some/root", (cmd, args, o) => {
-            calls.push([cmd, args, o.cwd]);
-            return "0123456789abcdef0123456789abcdef01234567\n";
-        });
-        assert.equal(head, "0123456789abcdef0123456789abcdef01234567");
-        assert.deepEqual(calls, [["git", ["rev-parse", "HEAD"], "/some/root"]]);
-        assert.equal(sourceCommit("/x", () => { throw new Error("no git"); }), null);
+    it("build refuses with no source_commit, a null one, or one that is not a 40-hex commit id; nothing written", async () => {
+        const bad = [undefined, null, "", "abc1234", SC.toUpperCase(), SC + "0", ` ${SC}`, SC.slice(0, 39) + "g", 1234];
+        for (const v of bad) {
+            const out = join(work, `nosc-${n++}`);
+            await assert.rejects(buildInstaller({ keyPem: K.priv, sourceCommit: v, out }), /no valid source commit/, String(v));
+            assert.equal(existsSync(out), false, String(v));
+            assert.throws(() => checkSourceCommit(v), /no valid source commit/, String(v));
+        }
+        assert.strictEqual(checkSourceCommit(SC), SC);
+        // The CLI without --source-commit (or with no value) exits 1 and writes nothing.
+        const keyPath = join(work, "build-cli-nosc.key.pem");
+        writeFileSync(keyPath, K.priv);
+        for (const extra of [[], ["--source-commit"]]) {
+            const out = join(work, `build-cli-nosc-${n++}`);
+            const lines = [];
+            assert.equal(await buildMain(["--key", keyPath, "--out", out, ...extra], (l) => lines.push(l)), 1, lines.join("\n"));
+            assert.match(lines.join("\n"), /^FAILED: no valid source commit/m);
+            assert.equal(existsSync(out), false);
+        }
     });
 
     it("verify CLI in process: an unknown argument returns exactly 2, a refusal exactly 1, OK exactly 0", async () => {
@@ -450,13 +464,13 @@ describe("build-installer: fails closed", () => {
         for (const f of ["package.json", "LICENSE", "NOTICE"]) writeFileSync(join(root, f), f === "package.json" ? '{"name":"x","version":"0"}' : "x\n");
         mkdirSync(join(root, "Dockerfile"));
         const out = join(work, "halfway");
-        await assert.rejects(buildInstaller({ keyPem: K.priv, out, root }));
+        await assert.rejects(buildInstaller({ keyPem: K.priv, sourceCommit: SC, out, root }));
         assert.equal(existsSync(out), false);
     });
 
     it("refuses to overwrite an existing output", async () => {
         const dir = await fresh();
-        await assert.rejects(buildInstaller({ keyPem: K.priv, out: dir }), /already exists/);
+        await assert.rejects(buildInstaller({ keyPem: K.priv, sourceCommit: SC, out: dir }), /already exists/);
         assert.equal(cli(dir).status, 0);
     });
 });
