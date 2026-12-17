@@ -178,6 +178,9 @@ export function loadHarnessConfig(raw) {
   // Fail closed (T2.11): a harness with no Tiresias is a harness with no policy. Cannot tell is a refusal.
   if (enabled && !tiresias)
     fail("harness.tiresias", "required when harness is enabled: the relay refuses to run without a Tiresias decision endpoint");
+  // Decided by Cristian 2026-12-16: "The relay refuses supervised calls until POST
+  // /cp/enterprise/approval exists (built by T1.32); harness.approval is mandatory (Cristian
+  // 2026-12-16, '2 go')." Migration note and the exact error: docs/harness-setup.md.
   if (enabled && !approval)
     fail("harness.approval", "required when harness is enabled: a supervised call needs an approval channel to create a proposal at");
 

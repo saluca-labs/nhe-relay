@@ -139,8 +139,9 @@ Each call is:
 The relay speaks `tiresias.enterprise.decision/v2` to `POST /cp/enterprise/decision` with
 `Authorization: Bearer <relay credential>`, body `{contract, agent, acting_as, method, path, site?,
 tool: {name, arguments}}` with the employee id as `acting_as`. A call proceeds only on HTTP 200 with
-`decision: "allow"`. `supervised` returns "Approval required" and does not run the call; anything else,
-a missing or malformed credential and any transport failure are refusals.
+`decision: "allow"`. `supervised` returns "Approval required" and does not run the call (see the
+approval channel below); anything else, a missing or malformed credential and any transport failure
+are refusals.
 
 **The relay holds a relay credential, never the Tiresias admin key.** A Tiresias admin issues one
 credential per relay with `POST /admin/relay-credentials` (`{tenant, site?, label?}`); it looks like
@@ -154,6 +155,50 @@ variable name contains `ADMIN`. If the credential is bound to a site, set `site`
 Grants are explicit: each employee needs a `grants` list and a bare `"*"` is refused. The contract files
 are vendored from tiresias-zt at the commit in `contracts/tiresias-enterprise-decision/PIN.json`; check
 them with `node tools/check-contract-pin.mjs` (add `--fetch` to compare against the pinned source).
+
+### Supervised calls and the approval channel (`harness.approval`, mandatory)
+
+A call Tiresias grades `supervised` creates one proposal (the real tool name and arguments) at the
+approval channel, `tiresias.enterprise.approval/v1` at `POST /cp/enterprise/approval`, and returns
+"Approval required ... Pending approval id: apr_..."; the call does not run. It runs only when the
+caller repeats it with the signed approval as `_approval`, and then only once: approve runs it once,
+deny or expiry never runs it (a retry gets a new approval id), and an approval channel that cannot be
+reached is a refusal. A timeout is never an approval.
+
+Run once needs a durable journal on the Node host: set `NHE_RELAY_APPROVAL_JOURNAL` to a file path
+on a persistent volume. Without it every approved call is refused (`approval_run_once_not_durable`).
+The host keeps `<journal>.lock` (holder id and lease expiry) and `<journal>.id` beside it. A journal
+that goes missing or is replaced after it existed is refused (`approval_run_once_store_unreadable`)
+until an operator restores it; a lock file whose lease cannot be read is never taken over.
+
+**Decided by Cristian 2026-12-16:** "The relay refuses supervised calls until POST
+/cp/enterprise/approval exists (built by T1.32); harness.approval is mandatory (Cristian 2026-12-16,
+'2 go')." Until that endpoint exists every supervised call is refused, and
+`contracts/tiresias-enterprise-approval/PIN.json` keeps `verified: false`.
+
+**Migration (existing configs).** `harness.approval` is required whenever `harness.enabled` is true.
+A config written before T1.16 has no such block and stops loading with:
+
+```
+HarnessConfigError: harness.approval: required when harness is enabled: a supervised call needs an approval channel to create a proposal at
+```
+
+Add the block (see `examples/configs/harness-mode.js`):
+
+```js
+"approval": {
+  "url": "https://<tiresias>/cp/enterprise/approval",
+  "secret": "TIRESIAS_RELAY_CREDENTIAL",   // env var name of the relay credential (tzr_...), never an ADMIN key
+  "signing_key": "APPROVAL_SIGNING_KEY",   // env var name of the shared HMAC key (32+ characters, 10+ distinct)
+  "agent": "<registry agent slug>",
+  "timeout_ms": 1000
+  // "site": "<site slug>" when the relay credential is bound to a site
+}
+```
+
+and set the two variables it names (`wrangler secret put ...` on the Worker, the environment on the
+Node host) plus `NHE_RELAY_APPROVAL_JOURNAL` on the Node host. There is no flag to turn the approval
+channel off: a harness without one does not start.
 
 ### soul-svc MCP contract (one agent per instance)
 
