@@ -19,9 +19,16 @@ form: the relay has no dependencies, so there is nothing to vendor. The artefact
 | `manifest.sig` | detached Ed25519 signature (base64) over the exact bytes of `manifest.json` |
 
 Installing is copying the directory and running `node host/server.js` (Node 20 or later) with
-`NHE_RELAY_PORT`, `RELAY_HMAC_KEY` and `RELAY_ENABLED` set. Nothing is fetched: the build
-refuses any module that imports or requires something other than a relative path or a `node:`
-builtin (including `require()`, `createRequire()` and same-line imports).
+`NHE_RELAY_PORT`, `RELAY_HMAC_KEY` and `RELAY_ENABLED` set. What the build enforces, exactly:
+a text scan of every module `host/server.js` reaches refuses an import or require of anything
+but a relative path or a `node:` builtin (static, same-line and dynamic `import`, `require()`,
+`module.require()`, `createRequire()` inline or via a variable); a load whose specifier is not
+one string literal (`import(x)`, `require(n)`, `rq(n)`); and a loader the scan cannot follow (a
+comment between `import`/`require` and its argument, `require` or `createRequire` assigned,
+passed, returned, destructured or read as a property). The scan is not a JavaScript parser and
+not a sandbox: a loader built at run time (`eval`, `new Function`, a computed name such as
+`globalThis["req" + "uire"]`) is not detected. It guards the repository's own reviewed source
+against an accidental dependency; it does not prove that arbitrary code fetches nothing.
 
 ## Build
 
@@ -54,11 +61,14 @@ node tools/verify-installer.mjs <artefact-dir> --pubkey <trusted-public.pem>
 
 Exit 0: every check holds. Exit 1: refused, one `REFUSED <path>: <reason>` line per problem.
 Exit 2: usage (no directory, no trusted key, a key that is not Ed25519, `--revoked-keys` /
-`--version-floor` given with no value, an unknown flag, or one of the removed
-`--insecure-skip-*` flags).
+`--version-floor` given with no value, `--pubkey` / `--revoked-keys` / `--version-floor` given
+more than once (a later value never overrides an earlier one), an unknown flag, or one of the
+removed `--insecure-skip-*` flags).
 
 **Decided by Cristian 2026-12-16: "Security checks are mandatory and fail closed; no opt-out
-flags (Cristian 2026-12-16, '2 go')."** This supersedes the 2026-12-10 ruling "On by default
+flags (Cristian 2026-12-16, '2 go')."** Cristian confirmed on 2026-12-16 ~21:45 PT ("go") that
+this ruling is his; that confirmation answers the DESIGN-CHOICE raised on PR #18 (security
+review 72c958bb2784). This supersedes the 2026-12-10 ruling "On by default
 (Recommended)", which allowed a logged opt-out, and the 2026-12-09 coordinator rule before it
 (optional inputs). Key revocation and anti-rollback ALWAYS run, and nothing turns them off: no
 flag, no environment variable (the verifier reads none), no library option.
@@ -126,6 +136,14 @@ Refused, each naming the file:
 | a removed `--insecure-skip-revocation` or `--insecure-skip-rollback` flag, with or without the inputs | `usage: <flag> was removed: key revocation and anti-rollback are mandatory and cannot be turned off` (exit 2) |
 | a library option other than `revocationList` / `versionFloor` (`skipRevocation`, `skipRollback`, any other) | `(options): unknown option <name>; key revocation and anti-rollback are mandatory and cannot be turned off` |
 | library options that are not an object (`null`, a string) | `(options): options is not an object` |
+| a signed manifest whose `schema` is not `nhe-relay.installer.manifest/v1` (other, absent) | `manifest.json: schema is not nhe-relay.installer.manifest/v1` |
+| a signed manifest entry whose `sha256` is not 64 lowercase hex | `<path>: sha256 is not 64 lowercase hex` |
+| a signed manifest entry whose `bytes` is not a non-negative integer | `<path>: bytes is not a non-negative integer` |
+| a manifest that is not valid JSON, even when signed | `manifest.json: not valid JSON` |
+| an entry that is not a regular file (a FIFO, socket or device), even when the manifest names it | `<path>: is not a regular file` (never opened) |
+| a version below the floor by a segment above 2^53 (`1.9007199254740992` under `1.9007199254740993`) | `manifest.json: version ... is lower than the floor ...` (segments compare as BigInt) |
+| a `--pubkey` that is not Ed25519 (RSA, etc.) | `usage: cannot load trusted key <file>: trusted key is rsa, not ed25519` (exit 2) |
+| `--pubkey`, `--revoked-keys` or `--version-floor` given twice | `usage: <flag> given more than once; each flag is taken once and a later value never overrides an earlier one` (exit 2) |
 
 ## How T1.02 consumes it
 
@@ -159,9 +177,10 @@ openssl pkey -in release.key.pem -pubout -out release.pub.pem
 
 ## Tests and planted faults
 
-`test/installer.test.js` (65 tests) and `test/guard-mutations.test.js`
+`test/installer.test.js` (76 tests; the real-FIFO test runs on POSIX hosts only, the same guard
+is tested on every host through `entryKind` and `diskProblems`) and `test/guard-mutations.test.js`
 (12 tests), both run by `node --test`. Each guard below was removed in turn
-(tools/guard-mutations.mjs, entries `installer I1` to `I51`; I41, I42 and I45 retired with the
+(tools/guard-mutations.mjs, entries `installer I1` to `I63`; I41, I42 and I45 retired with the
 opt-out on 2026-12-16) and the named tests went red, then green again with the guard restored:
 
 | Fault | Red test(s) |
@@ -210,6 +229,22 @@ opt-out on 2026-12-16) and the named tests went red, then green again with the g
 | I48 the removed `--insecure-skip-*` flags silently ignored | removed flags: usage refusal naming the flag; both removed flags together; in process: a removed flag returns exactly 2 |
 | I49 `--insecure-skip-rollback` no longer named as removed | the same three tests |
 | I50 options that are not an object accepted | any unknown option, or options that are not an object, is refused |
+| I51 source_commit given to the build not recorded | manifest source_commit is exactly the commit given to the build |
+| I34 build CLI misreads `--key` | build CLI with --key and --out: exit 0; unknown argument: exit 2; a failing build exits 1 |
+| I35 build CLI success not exit 0 | build CLI with --key and --out: exit 0, BUILT line, the artefact verifies |
+| I36 verify CLI unknown argument not exit 2 | verify CLI: an unknown flag or a second directory is a usage refusal, exit 2 |
+| I52 manifest schema not checked | a signed manifest whose schema is not the v1 schema |
+| I53 sha256 format not checked | a signed manifest entry whose sha256 is not 64 lowercase hex |
+| I54 bytes format not checked | a signed manifest entry whose bytes is not a non-negative integer |
+| I55 signed invalid JSON not refused (the parse throws instead) | a manifest that is not valid JSON, signed by the trusted key |
+| I56 a named non-regular file accepted (`e.kind === "link"` only) | an entry that is not a regular file is refused even when the manifest names it |
+| I57 a non-regular entry read as a file (`entryKind`) | the same test |
+| I58 a non-Ed25519 trusted key loaded (`loadPublicKey`) | CLI: a --pubkey that is not Ed25519 (RSA) is a usage refusal, exit 2 |
+| I59 a repeated value flag accepted, later value wins | CLI: --pubkey, --revoked-keys or --version-floor given twice |
+| I60 version segments compared as Number | versions compare exactly: a segment above 2^53 is not rounded |
+| I61 a comment between a load keyword and its argument accepted | refuses require taken as a value, module.require, a comment before the argument ...; hiddenLoad: null for direct literal calls ... |
+| I62 require or createRequire taken as a value accepted | the same two tests |
+| I63 the hidden-loader check not applied by the build | refuses require taken as a value, module.require, a comment before the argument, and createRequire passed on |
 
 The runner itself (`tools/guard-mutations.mjs`) is now a set of exported functions with its file
 and process access passed in, tested by `test/guard-mutations.test.js` with fakes (no nested test
@@ -220,9 +255,6 @@ script check negated (runs on import); G9 the survivor tail off by one; G10 a ca
 counted; G11 `$` patterns in the replacement honoured. 11 of 11 red. The test that every real
 entry's guard text is present is skipped only inside a guard-mutations run (where a guard is
 removed on purpose; the runner reports a missing guard itself as CANNOT TELL).
-| I34 build CLI misreads `--key` | build CLI with --key and --out: exit 0; unknown argument: exit 2; a failing build exits 1 |
-| I35 build CLI success not exit 0 | build CLI with --key and --out: exit 0, BUILT line, the artefact verifies |
-| I36 verify CLI unknown argument not exit 2 | verify CLI: an unknown flag or a second directory is a usage refusal, exit 2 |
 
 The junction test found a real gap during the work: on Windows, `lstat` and `readlink` do not
 report a directory junction as a link, so the first verifier walked into it. The walk now counts
@@ -462,13 +494,142 @@ $ # manifest.json: "source_commit": "28c6578a5c0a688b6bd3ee20577ec2f548c25e89"
 $ node tools/verify-installer.mjs <work>/nhe-relay-0.1.0 --pubkey <work>/e.pub.pem --revoked-keys <work>/none.txt --version-floor 0.1.0
 OK nhe-relay 0.1.0: 56 files verified, signature by key 1521deb31fb43a7b064b0cb2ce0ce9ee94b1135d19e37adcb30e8eb260e8266a   (exit 0)
 ```
+## Evidence: review 72c958bb2784 findings closed (2026-12-17)
+
+Cristian confirmed on 2026-12-16 ~21:45 PT ("go") that the "2 go" ruling (security checks
+mandatory and fail closed, no opt-out) is his; that answers the DESIGN-CHOICE on PR #18, and it
+is cited in `tools/verify-installer.mjs` and above. The findings of review 72c958bb2784, each
+closed:
+
+1. A test for every guard that had none: the `schema` check, the `sha256` and `bytes` format
+   checks, the signed-but-invalid-JSON refusal, the non-regular-file refusal, and the CLI
+   refusal of a non-Ed25519 `--pubkey`. To test the non-regular-file refusal on a host that
+   cannot make a FIFO (Windows), the walk's classification (`entryKind`) and the disk-versus-
+   manifest step (`diskProblems`) are exported and tested directly; a real FIFO test also runs
+   on POSIX hosts. Refactoring the walk moved the guard text of I2 and I8, so both entries
+   follow the new text (both still red, below).
+2. A repeated `--pubkey`, `--revoked-keys` or `--version-floor` is a usage refusal (exit 2)
+   naming the flag; a later value never overrides an earlier one.
+3. Version segments compare as BigInt, so a segment above 2^53 is not rounded.
+4. The import scan is still a text scan, not a parser (the relay has no dependencies, so there
+   is no parser to use offline). It now also refuses the forms the review named
+   (`const r = require; r(x)`, `module.require(x)`, `import /*c*/ (x)`) and related ones
+   (`require /*c*/ (x)`, `f(createRequire)`, `const { require: r } = module`); and the docs
+   claim "Nothing is fetched" is narrowed to exactly what the build enforces (What it is,
+   above), with the run-time loaders it does not detect named.
+5. Runs, below.
+
+Planted faults, run with `tools/guard-mutations.mjs`'s own `runMutants` (each mutant applied,
+the tests run, the file restored), with the test selection limited to `test/installer.test.js`
+and `test/guard-mutations.test.js`: a full `node --test` takes about 94 s here, so all 139
+mutants against the full suite (about 3.5 hours) does not fit this run's time limit. Every one
+of the 63 installer mutants was run; the other 76 guard code this change does not touch.
+`node --test` checks that every one of the 139 entries still names guard text present in its
+file (and that each mutation changes the file).
+
+```
+killed       installer I52: manifest schema not checked: 1 test(s) failed
+killed       installer I53: sha256 format not checked: 1 test(s) failed
+killed       installer I54: bytes format not checked: 1 test(s) failed
+killed       installer I55: signed invalid JSON not refused (throws instead): 1 test(s) failed
+killed       installer I56: a named non-regular file accepted: 1 test(s) failed
+killed       installer I57: a non-regular entry read as a file: 1 test(s) failed
+killed       installer I58: a non-Ed25519 trusted key loaded: 1 test(s) failed
+killed       installer I59: a repeated value flag accepted (later value wins): 1 test(s) failed
+killed       installer I60: version segments compared as Number: 1 test(s) failed
+killed       installer I61: a comment between a load keyword and its argument accepted: 2 test(s) failed
+killed       installer I62: require or createRequire taken as a value accepted: 2 test(s) failed
+killed       installer I63: the hidden-loader check not applied by the build: 1 test(s) failed
+all 12 mutants killed
+
+killed       installer I1: file hash not compared: 3 test(s) failed
+killed       installer I2: image tars skipped at verify: 1 test(s) failed
+killed       installer I3: file not in manifest accepted: 1 test(s) failed
+killed       installer I4: missing file accepted: 2 test(s) failed
+killed       installer I5: signature not checked: 3 test(s) failed
+killed       installer I6: missing manifest.sig accepted: 2 test(s) failed
+killed       installer I7: unsafe manifest path accepted: 3 test(s) failed
+killed       installer I8: links followed: 1 test(s) failed
+killed       installer I9: key_id not checked: 1 test(s) failed
+killed       installer I10: verify runs with no trusted key: 1 test(s) failed
+killed       installer I11: build signs without a key check: 1 test(s) failed
+killed       installer I12: build accepts a non-Ed25519 key: 1 test(s) failed
+killed       installer I13: build accepts a package import: 1 test(s) failed
+killed       installer I14: failed build leaves its output: 1 test(s) failed
+all 14 mutants killed
+
+killed       installer I15: build overwrites an existing output: 2 test(s) failed
+killed       installer I16: package.json not shipped: 1 test(s) failed
+killed       installer I17: image tars left out of the build: 2 test(s) failed
+killed       installer I18: manifest not-a-JSON-object guard removed: 1 test(s) failed
+killed       installer I19: signature-format guard removed: 1 test(s) failed
+killed       installer I20: duplicate-path guard removed: 1 test(s) failed
+killed       installer I21: self-named control file guard removed: 1 test(s) failed
+killed       installer I22: Windows reserved names and trailing dots accepted: 2 test(s) failed
+killed       installer I23: require() not scanned: 1 test(s) failed
+killed       installer I24: createRequire inline not scanned: 1 test(s) failed
+killed       installer I25: createRequire variable not scanned: 1 test(s) failed
+killed       installer I26: malformed revocation list not refused: 2 test(s) failed
+killed       installer I27: revoked key not refused: 2 test(s) failed
+killed       installer I28: anti-rollback check removed: 3 test(s) failed
+killed       installer I29: a value-less --version-floor or --revoked-keys is skipped: 2 test(s) failed
+killed       installer I30: an empty or flag-like value is taken as the value: 3 test(s) failed
+all 16 mutants killed
+
+killed       installer I31: an unreadable revoked-keys list is skipped: 1 test(s) failed
+killed       installer I32: a non-numeric version segment is read as 0: 4 test(s) failed
+killed       installer I33: source_commit not checked before the build: 1 test(s) failed
+killed       installer I51: source_commit given to the build not recorded: 1 test(s) failed
+killed       installer I34: build CLI misreads --key: 5 test(s) failed
+killed       installer I35: build CLI success not exit 0: 2 test(s) failed
+killed       installer I36: verify CLI unknown argument not exit 2: 3 test(s) failed
+killed       installer I37: no revocation list skips revocation (mandatory, Cristian 2026-12-16): 4 test(s) failed
+killed       installer I38: no version floor skips anti-rollback (mandatory, Cristian 2026-12-16): 2 test(s) failed
+killed       installer I39: a malformed version floor accepted: 2 test(s) failed
+killed       installer I40: a manifest version that is not a version accepted: 1 test(s) failed
+killed       installer I43: a non-literal import() or require() accepted by the build: 2 test(s) failed
+killed       installer I44: a non-literal call of a createRequire variable accepted: 2 test(s) failed
+killed       installer I46: the removed skipRevocation option accepted again: 1 test(s) failed
+killed       installer I47: the removed skipRollback option accepted again: 1 test(s) failed
+killed       installer I48: the removed --insecure-skip-* flags silently ignored: 3 test(s) failed
+killed       installer I49: --insecure-skip-rollback no longer named as removed: 3 test(s) failed
+killed       installer I50: options that are not an object accepted: 1 test(s) failed
+all 18 mutants killed
+```
+
+Full `node --test` (the task's test command) at be00ae1: 627 tests, 626 pass, 0 fail, 1 skipped
+(the real-FIFO test, POSIX only), exit 0. The same in a copy of the tree with no `.git`
+(`git rev-parse HEAD` fails there): 627, 626 pass, 0 fail, 1 skipped, exit 0.
+
+A fresh build with a new throwaway key (private half deleted right after the build) from
+be00ae1. The committed `docs/evidence/t1.00a-manifest.json`, `.sig` and `-ephemeral.pub.pem`
+are now this build (key ids in the earlier sections name earlier builds); its 56 file entries
+(path, bytes, sha256) equal those of the build they replace, because `tools/` is not shipped:
+
+```
+$ node tools/build-installer.mjs --key <work>/e.key.pem --source-commit be00ae18b2c4c8ee43edc6704dd80a5faa952f76 --out <work>/nhe-relay-0.1.0
+BUILT nhe-relay 0.1.0 at <work>\nhe-relay-0.1.0: 56 files, signed by key 78843fd9fd055394413405df923ac6cfa6e2a8c6b82c4c4a4c83ce0ad0f09881   (exit 0)
+$ node tools/verify-installer.mjs <work>/nhe-relay-0.1.0 --pubkey <work>/e.pub.pem --revoked-keys <work>/none.txt --version-floor 0.1.0
+OK nhe-relay 0.1.0: 56 files verified, signature by key 78843fd9fd055394413405df923ac6cfa6e2a8c6b82c4c4a4c83ce0ad0f09881   (exit 0)
+$ ... --revoked-keys <work>/none.txt --version-floor 9.9.9 --version-floor 0.1.0
+usage: --version-floor given more than once; each flag is taken once and a later value never overrides an earlier one   (exit 2)
+$ ... --pubkey <work>/e.pub.pem --pubkey <work>/e.pub.pem ...
+usage: --pubkey given more than once; each flag is taken once and a later value never overrides an earlier one   (exit 2)
+$ ... --revoked-keys <work>/none.txt --revoked-keys <work>/none.txt ...
+usage: --revoked-keys given more than once; each flag is taken once and a later value never overrides an earlier one   (exit 2)
+$ ... --pubkey <work>/rsa.pub.pem --revoked-keys <work>/none.txt --version-floor 0.1.0
+usage: cannot load trusted key <work>/rsa.pub.pem: trusted key is rsa, not ed25519   (exit 2)
+$ ... --revoked-keys <work>/none.txt --version-floor 0.9007199254740993
+REFUSED manifest.json: version 0.1.0 is lower than the floor 0.9007199254740993   (exit 1)
+```
+
 ## How to re-check
 
 ```bash
 node --test test/installer.test.js test/guard-mutations.test.js   # all pass
 node --test                                                       # the task's test command
 # the same in a copy of the tree without .git: it must also pass
-node tools/guard-mutations.mjs            # every mutant killed, installer I1-I51 included
+node tools/guard-mutations.mjs            # every mutant killed, installer I1-I63 included
 # on this branch, build with your own throwaway key:
 node tools/build-installer.mjs --key <your.key.pem> --source-commit $(git rev-parse HEAD) --out <dir>
 node tools/verify-installer.mjs <dir> --pubkey <your.pub.pem> --revoked-keys <empty-file> --version-floor 0.1.0
