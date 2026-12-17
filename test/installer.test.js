@@ -14,8 +14,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { buildInstaller, collectModules, nonLiteralLoad, checkSourceCommit, main as buildMain } from "../tools/build-installer.mjs";
-import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, OPTIONS, main as verifyMain } from "../tools/verify-installer.mjs";
+import { buildInstaller, collectModules, nonLiteralLoad, hiddenLoad, checkSourceCommit, main as buildMain } from "../tools/build-installer.mjs";
+import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, OPTIONS, VALUE_FLAGS, entryKind, diskProblems, main as verifyMain } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFY = join(ROOT, "tools", "verify-installer.mjs");
@@ -763,6 +763,179 @@ describe("verifyInstaller: revocation and anti-rollback are mandatory", () => {
         assert.deepEqual([...b], ["b".repeat(64)]);
         const c = parseRevocationList("");
         assert.equal(c.size, 0);
+    });
+});
+
+/** Rewrite dir's manifest with edit (on the parsed object, or raw bytes when edit returns a
+ *  Buffer) and sign the result with the trusted key, so only the guard under test can refuse. */
+function resign(dir, edit) {
+    const mPath = join(dir, "manifest.json");
+    const m = JSON.parse(readFileSync(mPath, "utf8"));
+    const out = edit(m);
+    const bytes = Buffer.isBuffer(out) ? out : Buffer.from(JSON.stringify(m, null, 2) + "\n");
+    writeFileSync(mPath, bytes);
+    writeFileSync(join(dir, "manifest.sig"), edSign(null, bytes, K.privateKey).toString("base64") + "\n");
+}
+
+// Security review 72c958bb2784 of PR #18: a test for each guard that had none, repeated flags
+// refused, exact version compare, and the loader forms the import scan missed. Each is shown red
+// with its guard removed by the installer I52-I63 entries of tools/guard-mutations.mjs.
+describe("verify-installer: guards named by review 72c958bb2784", () => {
+    const key = () => loadPublicKey(K.pub);
+    const reasons = (r) => r.problems.map((p) => `${p.path}: ${p.reason}`);
+
+    it("a signed manifest whose schema is not the v1 schema (other, absent): refused for the schema alone", async () => {
+        for (const schema of ["nhe-relay.installer.manifest/v2", undefined]) {
+            const dir = await fresh();
+            resign(dir, (m) => {
+                m.schema = schema;
+            });
+            const r = await verifyInstaller(dir, key(), OPTS);
+            assert.deepEqual(reasons(r), ["manifest.json: schema is not nhe-relay.installer.manifest/v1"], String(schema));
+        }
+    });
+
+    it("a signed manifest entry whose sha256 is not 64 lowercase hex: refused for the format, before any hashing", async () => {
+        for (const bad of [(h) => h.toUpperCase(), (h) => h.slice(1), () => 42]) {
+            const dir = await fresh();
+            let path;
+            resign(dir, (m) => {
+                const f = m.files.find((x) => x.path === "src/relay.js");
+                path = f.path;
+                f.sha256 = bad(f.sha256);
+            });
+            const r = await verifyInstaller(dir, key(), OPTS);
+            assert.deepEqual(reasons(r), [`${path}: sha256 is not 64 lowercase hex`]);
+        }
+    });
+
+    it("a signed manifest entry whose bytes is not a non-negative integer: refused for the format", async () => {
+        for (const bad of [-1, 1.5, "12", null]) {
+            const dir = await fresh();
+            resign(dir, (m) => {
+                m.files.find((x) => x.path === "src/relay.js").bytes = bad;
+            });
+            const r = await verifyInstaller(dir, key(), OPTS);
+            assert.deepEqual(reasons(r), ["src/relay.js: bytes is not a non-negative integer"], JSON.stringify(bad));
+        }
+    });
+
+    it("a manifest that is not valid JSON, signed by the trusted key: refused, never a throw (library and CLI)", async () => {
+        const dir = await fresh();
+        resign(dir, () => Buffer.from('{"schema": "nhe-relay.installer.manifest/v1",\n'));
+        const r = await verifyInstaller(dir, key(), OPTS);
+        assert.deepEqual(reasons(r), ["manifest.json: not valid JSON"]);
+        const c = cli(dir);
+        assert.equal(c.status, 1, c.out);
+        assert.equal(c.out, "REFUSED manifest.json: not valid JSON\n");
+    });
+
+    it("an entry that is not a regular file is refused even when the manifest names it, and is never hashed", () => {
+        const st = (dir, file) => ({ isDirectory: () => dir, isFile: () => file });
+        assert.equal(entryKind(false, st(false, false)), "other");
+        assert.equal(entryKind(false, st(false, true)), "file");
+        assert.equal(entryKind(false, st(true, false)), "dir");
+        assert.equal(entryKind(true, st(false, true)), "link");
+        const files = [{ path: "pipe", bytes: 0, sha256: "0".repeat(64) }, { path: "a.js", bytes: 3, sha256: "1".repeat(64) }];
+        const d = diskProblems([{ rel: "pipe", kind: "other" }, { rel: "a.js", kind: "file", bytes: 3 }, { rel: "manifest.json", kind: "file", bytes: 9 }], files);
+        assert.deepEqual(d.problems, [{ path: "pipe", reason: "is not a regular file" }, { path: "pipe", reason: "named in manifest but missing" }]);
+        assert.deepEqual(d.toHash.map((f) => f.path), ["a.js"]);
+    });
+
+    it("a real FIFO inside the artefact, named in the signed manifest: refused, not opened (POSIX hosts)", { skip: process.platform === "win32" && "no FIFO on Windows; the case is covered above" }, async () => {
+        const dir = await fresh();
+        const made = spawnSync("mkfifo", [join(dir, "pipe")]);
+        assert.equal(made.status, 0, "mkfifo");
+        resign(dir, (m) => {
+            m.files.push({ path: "pipe", bytes: 0, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
+            m.files.sort((a, b) => (a.path < b.path ? -1 : 1));
+        });
+        const r = await verifyInstaller(dir, key(), OPTS);
+        assert.equal(r.ok, false);
+        assert.ok(r.problems.some((p) => p.path === "pipe" && p.reason === "is not a regular file"), JSON.stringify(r.problems));
+    });
+
+    it("CLI: a --pubkey that is not Ed25519 (RSA) is a usage refusal, exit 2, naming the key type", async () => {
+        const dir = await fresh();
+        const rsaPath = join(work, "rsa.pub.pem");
+        writeFileSync(rsaPath, generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" }));
+        const c = cli(dir, rsaPath);
+        assert.equal(c.status, 2, c.out);
+        assert.match(c.out, /^usage: cannot load trusted key .*: trusted key is rsa, not ed25519$/m);
+        assert.doesNotMatch(c.out, /^(OK|REFUSED) /m);
+        assert.throws(() => loadPublicKey(readFileSync(rsaPath, "utf8")), /trusted key is rsa, not ed25519/);
+    });
+
+    it("CLI: --pubkey, --revoked-keys or --version-floor given twice is a usage refusal naming the flag; a later value never overrides", async () => {
+        const dir = await fresh();
+        const revoked = join(work, `revoked-twice-${n}.txt`);
+        writeFileSync(revoked, keyId(key()) + "\n");
+        const other = keys();
+        const otherPub = join(work, `other-${n}.pub.pem`);
+        writeFileSync(otherPub, other.pub);
+        // Each pair: the first value refuses on its own; the later value would pass if it won.
+        const cases = [
+            ["--pubkey", [dir, "--pubkey", otherPub, "--pubkey", pubPath, ...POLICY]],
+            ["--revoked-keys", [dir, "--pubkey", pubPath, "--revoked-keys", revoked, "--revoked-keys", emptyList, ...FLOOR]],
+            ["--version-floor", [dir, "--pubkey", pubPath, ...LIST, "--version-floor", "9.9.9", "--version-floor", "0.0.0"]],
+            ["--version-floor", [dir, "--pubkey", pubPath, ...LIST, "--version-floor", "0.0.0", "--version-floor", "0.0.0"]],
+        ];
+        for (const [flag, argv] of cases) {
+            const log = [];
+            assert.strictEqual(await verifyMain(argv, (l) => log.push(l)), 2, argv.join(" "));
+            assert.deepEqual(log, [`usage: ${flag} given more than once; each flag is taken once and a later value never overrides an earlier one`]);
+        }
+        assert.deepEqual(VALUE_FLAGS, ["--pubkey", "--revoked-keys", "--version-floor"]);
+        const r = spawnSync(process.execPath, [VERIFY, dir, "--pubkey", pubPath, ...LIST, "--version-floor", "9.9.9", "--version-floor", "0.0.0"], { encoding: "utf8" });
+        assert.equal(r.status, 2, r.stdout);
+        assert.doesNotMatch(r.stdout, /^OK /m);
+    });
+
+    it("versions compare exactly: a segment above 2^53 is not rounded (compareVersions and the floor check)", async () => {
+        assert.equal(compareVersions("0.9007199254740993", "0.9007199254740992"), 1);
+        assert.equal(compareVersions("0.9007199254740992", "0.9007199254740993"), -1);
+        assert.equal(compareVersions("18446744073709551617", "18446744073709551616"), 1);
+        assert.equal(compareVersions("1.007", "1.7"), 0);
+        const dir = await fresh();
+        resign(dir, (m) => {
+            m.version = "1.9007199254740992";
+        });
+        const low = await verifyInstaller(dir, key(), { revocationList: "", versionFloor: "1.9007199254740993" });
+        assert.deepEqual(reasons(low), ["manifest.json: version 1.9007199254740992 is lower than the floor 1.9007199254740993"]);
+        const same = await verifyInstaller(dir, key(), { revocationList: "", versionFloor: "1.9007199254740992" });
+        assert.equal(same.ok, true, JSON.stringify(same.problems));
+    });
+});
+
+describe("build-installer: loader forms the scan cannot follow (review 72c958bb2784)", () => {
+    it("refuses require taken as a value, module.require, a comment before the argument, and createRequire passed on", () => {
+        const root = mkdtempSync(join(work, "src-"));
+        mkdirSync(join(root, "host"));
+        writeFileSync(join(root, "host", "server.js"), 'import http from "node:http";\nimport { a } from "./a.js";\n');
+        const forms = [
+            "const r = require;\nexport const a = r(process.env.X);\n",
+            "export const a = module.require(process.env.X);\n",
+            "const r = module.require;\nexport const a = r(process.env.X);\n",
+            "export const a = await import /*c*/ (process.env.X);\n",
+            "export const a = await import // c\n(process.env.X);\n",
+            "export const a = require /*c*/ (process.env.X);\n",
+            'import { createRequire } from "node:module";\nconst f = (g) => g(import.meta.url);\nexport const a = f(createRequire)(process.env.X);\n',
+            "const { require: r } = module;\nexport const a = r(process.env.X);\n",
+        ];
+        for (const text of forms) {
+            writeFileSync(join(root, "host", "a.js"), text);
+            assert.throws(() => collectModules("host/server.js", root), /host\/a\.js (uses a module loader in a form the build cannot follow|loads a module whose specifier is not a string literal)/, text);
+        }
+        for (const text of forms.filter((t) => !t.includes("module.require(process"))) assert.notEqual(hiddenLoad(text), null, text);
+    });
+
+    it("hiddenLoad: null for direct literal calls, createRequire imported by name, and prose that says require", () => {
+        assert.equal(hiddenLoad('import { readFileSync, createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");\n'), null);
+        assert.equal(hiddenLoad('const x = require("./b.js");\n// all other methods require a valid bearer token\n'), null);
+        assert.equal(hiddenLoad('export const a = await import("./b.js");\n'), null);
+        assert.equal(hiddenLoad("const r = require;"), "= require");
+        assert.equal(hiddenLoad("import /*c*/ (x)"), "import /*");
+        assert.deepEqual(collectModules().length > 0, true, "the relay's own modules use no hidden loader");
     });
 });
 

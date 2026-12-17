@@ -9,7 +9,7 @@
 //   exit 0  every check holds
 //   exit 1  refused; one line per problem, each naming the file
 //   exit 2  usage error (no directory, no trusted key, a key that is not Ed25519, an unknown or
-//           removed flag)
+//           removed flag, or --pubkey / --revoked-keys / --version-floor given more than once)
 //
 // The trusted key always comes from the caller. The artefact never supplies its own key: a
 // bundle that carries the key it was signed with proves nothing.
@@ -28,7 +28,9 @@
 // malformed revocation list, or a missing or malformed version floor, is a refusal (exit 1),
 // never a pass. The removed --insecure-skip-revocation / --insecure-skip-rollback flags are a
 // usage refusal (exit 2) naming the flag, never ignored; any other unknown flag, and any
-// library option other than revocationList and versionFloor, is refused too.
+// library option other than revocationList and versionFloor, is refused too. Cristian confirmed
+// on 2026-12-16 ~21:45 PT ("go") that this "2 go" ruling is his; that confirmation answers the
+// DESIGN-CHOICE raised on PR #18 (security review 72c958bb2784).
 
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync, lstatSync, realpathSync, existsSync } from "node:fs";
@@ -88,15 +90,17 @@ export function isVersion(v) {
 
 /** Compare two dot-separated numeric version strings. Returns -1, 0, or 1. Throws when either is
  *  not a version: every segment must be one or more digits, so "", "1..2" and " " are refused
- *  rather than read as 0. */
+ *  rather than read as 0. Segments compare exactly as BigInt, never as Number: a segment above
+ *  2^53 would round, so "0.9007199254740993" would read as equal to "0.9007199254740992" (security
+ *  review 72c958bb2784 of PR #18). */
 export function compareVersions(a, b) {
     if (!isVersion(a) || !isVersion(b)) throw new Error(`invalid version: ${a} or ${b}`);
     const pa = a.split(".");
     const pb = b.split(".");
     const len = Math.max(pa.length, pb.length);
     for (let i = 0; i < len; i++) {
-        const da = Number(pa[i] ?? 0);
-        const db = Number(pb[i] ?? 0);
+        const da = BigInt(pa[i] ?? 0);
+        const db = BigInt(pb[i] ?? 0);
         if (da < db) return -1;
         if (da > db) return 1;
     }
@@ -132,6 +136,16 @@ function isLink(dirent, p, st, parentReal) {
     }
 }
 
+/** The kind of a directory entry: "link" when any link signal holds, else "dir", "file" for a
+ *  regular file, and "other" for anything else (a FIFO, a socket, a device), which the verifier
+ *  refuses. Exported so the "other" case is tested on hosts that cannot make such an entry. */
+export function entryKind(link, st) {
+    if (link) return "link";
+    if (st.isDirectory()) return "dir";
+    if (st.isFile()) return "file";
+    return "other";
+}
+
 /** Every entry under dir as a relative forward-slash path, with its kind. Links are not followed. */
 function walk(dir) {
     const out = [];
@@ -141,10 +155,10 @@ function walk(dir) {
             const p = join(abs, d.name);
             const rel = relative(dir, p).split("\\").join("/");
             const st = lstatSync(p);
-            if (isLink(d, p, st, real)) out.push({ rel, kind: "link" });
-            else if (st.isDirectory()) visit(p);
-            else if (st.isFile()) out.push({ rel, kind: "file", bytes: st.size });
-            else out.push({ rel, kind: "other" });
+            const kind = entryKind(isLink(d, p, st, real), st);
+            if (kind === "dir") visit(p);
+            else if (kind === "file") out.push({ rel, kind, bytes: st.size });
+            else out.push({ rel, kind });
         }
     };
     visit(dir);
@@ -258,10 +272,27 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
     if (compareVersions(manifest.version, floor) < 0) return refuse(MANIFEST, `version ${manifest.version} is lower than the floor ${floor}`);
 
     // 5. What is on disk against what the manifest lists.
+    const { problems, toHash } = diskProblems(walk(dir), manifest.files);
+    for (const f of toHash) {
+        if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: "sha256 differs from manifest" });
+    }
+    return { ok: problems.length === 0, problems, manifest };
+}
+
+/**
+ * The on-disk entries (from the walk) against the manifest's file list, before any hashing.
+ * A link or any entry that is not a regular file is refused even when the manifest names it (a
+ * FIFO named in a signed manifest would otherwise be opened and read). Exported so that refusal
+ * is tested with an "other" entry on hosts that cannot create one.
+ * @returns {{ problems: { path: string, reason: string }[], toHash: any[] }} toHash: the listed
+ *   files present with the listed size, still to be hashed.
+ */
+export function diskProblems(entries, files) {
     const problems = [];
-    const listed = new Map(manifest.files.map((f) => [f.path, f]));
+    const toHash = [];
+    const listed = new Map(files.map((f) => [f.path, f]));
     const present = new Map();
-    for (const e of walk(dir)) {
+    for (const e of entries) {
         if (e.rel === MANIFEST || e.rel === SIGNATURE) continue;
         if (e.kind !== "file") {
             problems.push({ path: e.rel, reason: e.kind === "link" ? "is a link, not a file" : "is not a regular file" });
@@ -270,7 +301,7 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
         present.set(e.rel, e);
         if (!listed.has(e.rel)) problems.push({ path: e.rel, reason: "not in manifest" });
     }
-    for (const f of manifest.files) {
+    for (const f of files) {
         const e = present.get(f.path);
         if (!e) {
             problems.push({ path: f.path, reason: "named in manifest but missing" });
@@ -280,9 +311,9 @@ export async function verifyInstaller(dir, trustedKey, opts = {}) {
             problems.push({ path: f.path, reason: `size ${e.bytes} differs from manifest ${f.bytes}` });
             continue;
         }
-        if ((await sha256File(join(dir, f.path))) !== f.sha256) problems.push({ path: f.path, reason: "sha256 differs from manifest" });
+        toHash.push(f);
     }
-    return { ok: problems.length === 0, problems, manifest };
+    return { problems, toHash };
 }
 
 /** The value after a flag, or null when there is none: end of the arguments, an empty or
@@ -297,6 +328,10 @@ function flagValue(args) {
  *  closed; no opt-out flags). Given, either is a usage refusal naming it, never ignored. */
 export const REMOVED_FLAGS = ["--insecure-skip-revocation", "--insecure-skip-rollback"];
 
+/** The flags that take a value. Each may be given once: a repeat is a usage refusal naming the
+ *  flag, so a later value can never override an earlier one (security review 72c958bb2784). */
+export const VALUE_FLAGS = ["--pubkey", "--revoked-keys", "--version-floor"];
+
 /** CLI. Returns the exit code; prints one line per problem on log. */
 export async function main(argv, log = console.log) {
     const args = [...argv];
@@ -304,8 +339,16 @@ export async function main(argv, log = console.log) {
     let pub = null;
     let versionFloor = undefined;
     let revokedKeysPath = undefined;
+    const given = new Set();
     while (args.length) {
         const a = args.shift();
+        if (VALUE_FLAGS.includes(a)) {
+            if (given.has(a)) {
+                log(`usage: ${a} given more than once; each flag is taken once and a later value never overrides an earlier one`);
+                return 2;
+            }
+            given.add(a);
+        }
         if (a === "--pubkey") pub = flagValue(args);
         else if (REMOVED_FLAGS.includes(a)) {
             log(`usage: ${a} was removed: key revocation and anti-rollback are mandatory and cannot be turned off`);

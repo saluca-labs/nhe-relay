@@ -16,8 +16,12 @@
 // The relay has no dependencies, so there is nothing to vendor: installing is copying the
 // directory and running `node host/server.js` (Node 20+). The build refuses a module that
 // imports or requires anything but a relative path or a node: builtin (including require(),
-// createRequire() and same-line imports), because that would need the network, and any load
-// call whose specifier is not a string literal (import(x)), because it cannot tell what it loads.
+// createRequire() and same-line imports), because that would need the network; any load call
+// whose specifier is not a string literal (import(x)), because it cannot tell what it loads; and
+// a loader it cannot follow (a comment between import and its argument, require or
+// createRequire taken as a value). This is a text scan of the repository's own reviewed source,
+// not a JavaScript parser and not a sandbox: a loader built at run time (eval, new Function, a
+// computed name such as globalThis["req" + "uire"]) is not detected.
 //
 // Fail closed: no key, or a key that is not Ed25519, means no artefact. The files are copied
 // first and hashed after the copy; the manifest is signed last; the finished artefact is then
@@ -57,6 +61,25 @@ export function nonLiteralLoad(text) {
     return null;
 }
 
+// A loader the scan cannot follow (security review 72c958bb2784 of PR #18): a comment between a
+// load keyword and its argument (import /*c*/ (x)), and require or createRequire used as a value
+// rather than called (const r = require; r(x), const r = module.require, f(createRequire)). The
+// names inside an import { ... } clause are cut first, so importing createRequire by name is fine.
+const COMMENT_AFTER_LOAD = /\b(?:import|require|createRequire)\s*\/[*/]/;
+const LOADER_AS_VALUE = /(?:[=(,:[?&|.{]|\breturn)\s*(?:require|createRequire)\b(?!\s*\()/;
+const IMPORT_CLAUSE = /\bimport\s*\{[^}]*\}/g;
+
+/** The first use of a loader in text that the scan cannot follow, or null when there is none:
+ *  a comment between import/require/createRequire and its argument, or require/createRequire
+ *  taken as a value (assigned, passed, returned, destructured, read as a property). */
+export function hiddenLoad(text) {
+    const c = COMMENT_AFTER_LOAD.exec(text);
+    if (c) return c[0];
+    const v = LOADER_AS_VALUE.exec(text.replace(IMPORT_CLAUSE, "import {}"));
+    if (v) return v[0];
+    return null;
+}
+
 /** Extract every module specifier from source text: static and dynamic imports, require() calls,
  *  and createRequire() results (inline or via a variable). Conservative: a false positive (flagging
  *  something that is not really a load) is safe; a false negative (missing one) is not.
@@ -88,6 +111,8 @@ export function collectModules(entry = ENTRY, root = ROOT) {
         if (seen.has(rel)) return;
         seen.add(rel);
         const text = readFileSync(join(root, rel), "utf8");
+        const hidden = hiddenLoad(text);
+        if (hidden !== null) throw new Error(`${rel} uses a module loader in a form the build cannot follow (${hidden.trim()}); call it directly with a string literal`);
         const loose = nonLiteralLoad(text);
         if (loose !== null) throw new Error(`${rel} loads a module whose specifier is not a string literal (${loose.trim()}); the build cannot tell what it would fetch`);
         const specs = extractSpecifiers(text);
