@@ -171,10 +171,23 @@ The host keeps `<journal>.lock` (holder id and lease expiry) and `<journal>.id` 
 that goes missing or is replaced after it existed is refused (`approval_run_once_store_unreadable`)
 until an operator restores it; a lock file whose lease cannot be read is never taken over.
 
+The lease only keeps two relays from fighting over the journal; it is wall-clock best effort and run
+once does not rest on it. Each owner of the journal writes a fence marker (`{"fence": n}`, one above
+the highest in the journal) when it takes the journal, and every redemption reads the journal before
+and after it writes its record: a newer fence, or its own record missing, is a refusal and the call
+does not run. A relay that stalled past its lease (a GC pause, a suspended VM, a slow clock) may still
+append one record after it lost the journal, which only burns that approval id; it can never run a
+call. If the host crashes in the middle of compacting the journal, the journal is left at
+`<journal>.compacting` and every supervised call is refused until an operator renames that file back
+to the journal path (it holds every record).
+
 **Decided by Cristian 2026-12-16:** "The relay refuses supervised calls until POST
 /cp/enterprise/approval exists (built by T1.32); harness.approval is mandatory (Cristian 2026-12-16,
 '2 go')." Until that endpoint exists every supervised call is refused, and
-`contracts/tiresias-enterprise-approval/PIN.json` keeps `verified: false`.
+`contracts/tiresias-enterprise-approval/PIN.json` keeps `verified: false`. An unverified pin never
+lets a call through: the relay has no switch that skips the approval channel, and a channel that
+does not answer is a refusal. T1.32 builds the endpoint, sets `verified: true` and adds a test
+against the real endpoint.
 
 **Migration (existing configs).** `harness.approval` is required whenever `harness.enabled` is true.
 A config written before T1.16 has no such block and stops loading with:

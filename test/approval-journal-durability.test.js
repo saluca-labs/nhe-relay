@@ -213,12 +213,15 @@ describe("T1.16 durability finding 2: the lock lease is recorded in the lock fil
 
   it("a second limiter in this process never takes a journal held here, even after the holder's recorded lease lapsed", async () => {
     const path = journalPath();
-    const first = new LocalLimiter({ journalPath: path, leaseMs: 50 });
+    // A lease long enough that a slow fsync under a loaded test run cannot lapse it during the
+    // first limiter's own acquisition (50 ms did, and made this test flaky).
+    const first = new LocalLimiter({ journalPath: path, leaseMs: 600 });
     expect(first.onceRefusal).toBe(null);
     // The holder's heartbeat stalls; its recorded lease lapses.
     clearInterval(first.timer);
-    await new Promise((r) => setTimeout(r, 120));
-    const second = new LocalLimiter({ journalPath: path, leaseMs: 50 });
+    await new Promise((r) => setTimeout(r, 800));
+    expect(JSON.parse(readFileSync(path + ".lock", "utf8")).expires < Date.now()).toBe(true);
+    const second = new LocalLimiter({ journalPath: path, leaseMs: 600 });
     expect(second.onceRefusal).toBe("run_once_store_locked");
     expect(lockOf(path).id).toBe(first.id);
     second.close();

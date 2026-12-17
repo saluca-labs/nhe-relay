@@ -212,6 +212,16 @@ describe("T1.16 fence: a stalled holder never runs a call after losing the journ
     lim.close();
   });
 
+  it("a journal swapped with its id file under a holder is refused even when it copies the holder's fence marker (another journal id)", async () => {
+    const path = journalPath();
+    const lim = durableLimiter(path);
+    expect(await redeem(lim, approval("apr_00112233445566f8"))).toEqual({ ok: true });
+    writeFileSync(path, JSON.stringify({ journal: "2".repeat(32) }) + "\n" + JSON.stringify({ fence: lim.fence }) + "\n");
+    writeFileSync(path + ".id", "2".repeat(32));
+    expect(await redeem(lim, approval("apr_00112233445566fa"))).toEqual({ ok: false, reason: "approval_run_once_store_unreadable" });
+    lim.close();
+  });
+
   it("the journal rolled back under a holder (its own fence marker gone) is refused, never read as ours", async () => {
     const path = journalPath();
     const lim = durableLimiter(path);
