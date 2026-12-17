@@ -9,13 +9,13 @@
 //       could be unlinked by a process that had judged the OLD lock stale, and both held the
 //       journal.
 // The lock now holds an owner token (random id, host, pid, process start time), staleness is a
-// lapsed lease (mtime), the takeover renames the lock to a private claim and checks it is the
+// lapsed lease (the expiry the lock file records, not its mtime: review round of 2026-12-16), the takeover renames the lock to a private claim and checks it is the
 // stale lock that was judged, and ownership is re-checked after O_EXCL and around every
 // redemption.
 
 import { describe, it, expect } from "./expect.js";
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, utimesSync, statSync, appendFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { LocalLimiter, ownerToken, LOCK_LEASE_MS } from "../host/local-limiter.js";
 import { windowKey } from "../src/limiter-core.js";
@@ -28,14 +28,22 @@ const CHANNEL_URL = new URL("../src/harness/approval-channel.js", import.meta.ur
 const approval = (id = "apr_00112233445566aa") => ({ approval_id: id, ts: Math.floor(Date.now() / 1000) });
 const redeem = (lim, a = approval()) => redeemApproval({ take: (r) => lim.take(r) }, a);
 
-/** A lock file written by "another owner", fresh unless `ageMs` backdates its mtime. */
+/**
+ * A lock file written by "another owner" (an owner token), with a recorded lease that is live
+ * unless `ageMs` puts its expiry that far in the past (the lease is the recorded expiry, never
+ * the file's mtime; see approval-journal-durability.test.js). Returns the text written.
+ */
 function plantLock(path, token, ageMs = 0) {
-  writeFileSync(path + ".lock", token);
-  if (ageMs > 0) {
-    const t = new Date(Date.now() - ageMs);
-    utimesSync(path + ".lock", t, t);
-  }
+  const text = JSON.stringify({ ...JSON.parse(token), expires: ageMs > 0 ? Date.now() - ageMs : Date.now() + LOCK_LEASE_MS });
+  writeFileSync(path + ".lock", text);
+  return text;
 }
+
+/** A sibling's lock record with a live lease (the text written to the lock file). */
+const liveLock = () => JSON.stringify({ ...JSON.parse(siblingToken()), expires: Date.now() + LOCK_LEASE_MS });
+
+/** The holder id the lock file records. */
+const lockId = (path) => JSON.parse(readFileSync(path + ".lock", "utf8")).id;
 
 /** Another process's token that shares our host AND our pid (a sibling container, both pid 1). */
 const siblingToken = () => JSON.stringify({ id: "f".repeat(32), host: hostname(), pid: process.pid, start: 1 });
@@ -44,7 +52,7 @@ const siblingToken = () => JSON.stringify({ id: "f".repeat(32), host: hostname()
 function racerTakes(path) {
   const code = `import { LocalLimiter } from ${JSON.stringify(LIMITER_URL)};
 const l = new LocalLimiter({ journalPath: process.env.JP });
-process.stdout.write(JSON.stringify({ refusal: l.onceRefusal, token: l.token }));
+process.stdout.write(JSON.stringify({ refusal: l.onceRefusal, token: l.token, id: l.id }));
 process.exit(0);`;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, JP: path }, encoding: "utf8" });
   return JSON.parse(r.stdout);
@@ -65,8 +73,7 @@ describe("T1.16 lock finding 1: the lock owner is a token, never the pid alone",
 
   it("a live lock that names OUR pid and host (a sibling container, both pid 1) is not taken over", async () => {
     const path = journalPath();
-    const sibling = siblingToken();
-    plantLock(path, sibling);
+    const sibling = plantLock(path, siblingToken());
     const lim = durableLimiter(path);
     expect(lim.onceRefusal).toBe("run_once_store_locked");
     expect(await redeem(lim)).toEqual({ ok: false, reason: "approval_run_once_store_locked" });
@@ -94,7 +101,7 @@ describe("T1.16 lock finding 1: the lock owner is a token, never the pid alone",
     plantLock(path, siblingToken(), LOCK_LEASE_MS + 5_000);
     const lim = durableLimiter(path);
     expect(lim.onceRefusal).toBe(null);
-    expect(readFileSync(path + ".lock", "utf8")).toBe(lim.token);
+    expect(lockId(path)).toBe(lim.id);
     expect(await redeem(lim, used)).toEqual({ ok: false, reason: "approval_already_used" });
     expect(await redeem(lim)).toEqual({ ok: true });
     lim.close();
@@ -103,10 +110,10 @@ describe("T1.16 lock finding 1: the lock owner is a token, never the pid alone",
   it("the heartbeat renews the lease, so a held lock never looks stale to another limiter", () => {
     const path = journalPath();
     const lim = durableLimiter(path);
-    const old = new Date(Date.now() - LOCK_LEASE_MS - 5_000);
-    utimesSync(path + ".lock", old, old);
+    // Our recorded lease is about to end; the heartbeat moves its expiry a full lease ahead.
+    writeFileSync(path + ".lock", JSON.stringify({ ...JSON.parse(readFileSync(path + ".lock", "utf8")), expires: Date.now() + 1_000 }));
     lim.heartbeat();
-    expect(Date.now() - statSync(path + ".lock").mtimeMs < LOCK_LEASE_MS).toBe(true);
+    expect(JSON.parse(readFileSync(path + ".lock", "utf8")).expires > Date.now() + LOCK_LEASE_MS - 1_000).toBe(true);
     const racer = racerTakes(path);
     expect(racer.refusal).toBe("run_once_store_locked");
     expect(lim.ownsLock()).toBe(true);
@@ -136,17 +143,17 @@ describe("T1.16 lock finding 2: the stale-lock takeover is atomic", () => {
     expect(racer.refusal).toBe(null);
     expect(lim.onceRefusal).toBe("run_once_store_locked");
     expect(existsSync(path + ".lock")).toBe(true);
-    expect(readFileSync(path + ".lock", "utf8")).toBe(racer.token);
+    expect(lockId(path)).toBe(racer.id);
     expect(await redeem(lim)).toEqual({ ok: false, reason: "approval_run_once_store_locked" });
     lim.close();
-    expect(readFileSync(path + ".lock", "utf8")).toBe(racer.token);
+    expect(lockId(path)).toBe(racer.id);
   });
 
   it("race: the lock moves to another owner after we hold it; the next redemption is refused and does not run", async () => {
     const path = journalPath();
     const lim = durableLimiter(path);
     expect(await redeem(lim)).toEqual({ ok: true });
-    const other = siblingToken();
+    const other = liveLock();
     writeFileSync(path + ".lock", other);
     expect(await redeem(lim, approval("apr_00112233445566ad"))).toEqual({ ok: false, reason: "approval_run_once_store_locked" });
     expect(readFileSync(path, "utf8")).not.toContain("apr_00112233445566ad");
@@ -156,7 +163,7 @@ describe("T1.16 lock finding 2: the stale-lock takeover is atomic", () => {
 
   it("race: another owner's token replaces ours right after our O_EXCL create; we do not take the journal", async () => {
     const path = journalPath();
-    const other = siblingToken();
+    const other = liveLock();
     const lim = new LocalLimiter({ journalPath: path, afterLockWrite: (lp) => writeFileSync(lp, other) });
     expect(lim.onceRefusal).toBe("run_once_store_locked");
     expect(lim.lockPath).toBe(null);
@@ -168,7 +175,7 @@ describe("T1.16 lock finding 2: the stale-lock takeover is atomic", () => {
   it("close() never removes a lock that another owner holds by then", () => {
     const path = journalPath();
     const lim = durableLimiter(path);
-    const other = siblingToken();
+    const other = liveLock();
     writeFileSync(path + ".lock", other);
     lim.close();
     expect(readFileSync(path + ".lock", "utf8")).toBe(other);

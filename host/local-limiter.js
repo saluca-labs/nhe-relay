@@ -21,26 +21,40 @@
 //   - every approval_once counter is appended to the journal and fsynced BEFORE take() says ok,
 //     and the journal is read back at start and again before every redemption, so a restart
 //     or a later owner still knows every redeemed id;
-//   - the journal is held under an exclusive lock file (<journal>.lock), created with O_EXCL and
-//     holding an owner token: a random id plus host, pid and process start time. The pid is
-//     never the owner on its own: two relay containers sharing the journal volume both run as
-//     pid 1, so "the lock names my pid" says nothing about who holds it.
-//   - the owner keeps a lease on the lock by touching its mtime every leaseMs / 3. A lock is
-//     stale only when its lease has lapsed (mtime older than leaseMs); a live owner, on any
-//     host or in any container, is never taken over. A limiter that finds the lock held keeps
-//     refusing approval_once rules ("run_once_store_locked") and tries again at its next
-//     redemption, so a restarted container takes the journal back once the old lease lapses.
+//   - the journal's first line is a header naming a random journal id, and the same id is kept
+//     beside it in <journal>.id. A journal that is missing, emptied, or carries another id
+//     after one existed is a refusal ("run_once_store_unreadable"): an absent or replaced
+//     journal never reads as empty (cannot tell is never a pass). A journal whose .id file is
+//     missing (a crash right after the journal was created) is adopted from its own header;
+//   - the journal is held under an exclusive lock file (<journal>.lock), created with O_EXCL. The
+//     lock file records its holder (a random id plus host, pid and process start time) and the
+//     lease expiry (ms since the epoch). The pid is never the owner on its own: two relay
+//     containers sharing the journal volume both run as pid 1.
+//   - the lease is the expiry the lock file records, never the file's mtime (an mtime is set by
+//     another host's clock or file system and says nothing reliable about the holder). The
+//     holder renews it every leaseMs / 3. A lock is stale only when its recorded lease has
+//     lapsed; a lock whose lease cannot be read (empty, not JSON, no holder id, no numeric
+//     expiry) is refused and left alone, never taken over. A holder whose own recorded lease has
+//     lapsed no longer owns the journal (another owner may be taking it) and refuses until it
+//     takes the lock again. A limiter that finds the lock held keeps refusing approval_once
+//     rules ("run_once_store_locked") and tries again at its next redemption.
 //   - the takeover of a stale lock is atomic: the lock is renamed to a private claim name
 //     (only one racer can move a given file), and the claimed file must still hold the stale
-//     token that was judged; if it holds anything else (a racer's fresh lock) it is put back
-//     and the journal is not taken. After O_EXCL the token is read back, and before and after
-//     every redemption the lock must still hold this owner's token, else the redemption is
-//     refused and the call does not run.
+//     record that was judged; if it holds anything else (a racer's fresh lock, or a renewal) it
+//     is put back and the journal is not taken. After O_EXCL the record is read back, and
+//     before and after every redemption the lock must still hold this owner's live lease, else
+//     the redemption is refused and the call does not run.
+//   - compaction (prune) writes the live records to a temp file, fsyncs it, renames it over the
+//     journal and fsyncs the directory, so a crash leaves either the old journal or the new
+//     one, never an empty one. A step that fails is a refusal. Where the directory cannot be
+//     fsynced at all (Node on Windows returns EPERM), the journal is never compacted: it is
+//     kept whole, which costs only its size.
 //   - a journal that cannot be read or written is a refusal ("run_once_store_unreadable"),
 //     never a pass.
 // Other counters (rate limits, spend) stay in memory, as before.
 
-import { openSync, closeSync, writeSync, fsyncSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, statSync, utimesSync, linkSync } from "node:fs";
+import { openSync, closeSync, writeSync, fsyncSync, ftruncateSync, readFileSync, renameSync, unlinkSync, linkSync } from "node:fs";
+import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { takeAll, windowKey } from "../src/limiter-core.js";
@@ -48,27 +62,60 @@ import { takeAll, windowKey } from "../src/limiter-core.js";
 const DAY = 86_400;
 /** Counter key prefix of the run-once approval rules (approval-channel.js approvalOnceRule). */
 const ONCE_PREFIX = "approval_once:";
-/** Default lease on the journal lock: a lock untouched for this long is stale. */
+/** Default lease on the journal lock: a lock whose recorded expiry has passed is stale. */
 export const LOCK_LEASE_MS = 30_000;
-/** When this process started (ms since the epoch), part of the owner token. */
+/** When this process started (ms since the epoch), part of the owner record. */
 const PROCESS_START_MS = Math.round(Date.now() - process.uptime() * 1000);
+const ID_RE = /^[0-9a-f]{32}$/;
 
 /** Journal paths locked by a limiter in THIS process (a second one on the same path is refused). */
 const heldHere = new Set();
 
-/** A fresh owner token: random id, host, pid and process start time (never the pid alone). */
+/** A fresh owner identity, as JSON: random id, host, pid and process start time (never the pid alone). */
 export function ownerToken() {
     return JSON.stringify({ id: randomBytes(16).toString("hex"), host: hostname(), pid: process.pid, start: PROCESS_START_MS });
 }
 
-/** The lock file's text and mtime, or null when there is no lock file. Throws on other errors. */
+/** The lock record in `text` ({id, expires, ...}), or null when its holder or lease cannot be read. */
+export function parseLock(text) {
+    let rec;
+    try {
+        rec = JSON.parse(text);
+    } catch {
+        return null;
+    }
+    if (rec === null || typeof rec !== "object" || typeof rec.id !== "string" || !ID_RE.test(rec.id)) return null;
+    if (!Number.isSafeInteger(rec.expires) || rec.expires <= 0) return null;
+    return rec;
+}
+
+/** The lock file's text, or null when there is no lock file. Throws on other errors. */
 function readLock(lockPath) {
     try {
-        const text = readFileSync(lockPath, "utf8");
-        return { text, mtimeMs: statSync(lockPath).mtimeMs };
+        return readFileSync(lockPath, "utf8");
     } catch (e) {
         if (e?.code === "ENOENT") return null;
         throw e;
+    }
+}
+
+/** A file's text, or null when it does not exist. Throws on other errors. */
+function readIfExists(path) {
+    try {
+        return readFileSync(path, "utf8");
+    } catch (e) {
+        if (e?.code === "ENOENT") return null;
+        throw e;
+    }
+}
+
+/** fsync a directory, so a rename or create in it survives a crash. Throws where unsupported. */
+function fsyncDirectory(dir) {
+    const fd = openSync(dir, "r");
+    try {
+        fsyncSync(fd);
+    } finally {
+        closeSync(fd);
     }
 }
 
@@ -78,12 +125,15 @@ function readLock(lockPath) {
  */
 export class LocalLimiter {
     /**
-     * @param {{journalPath?: string, leaseMs?: number, beforeTakeover?: (lockPath: string) => void, afterLockWrite?: (lockPath: string) => void}} [opts]
+     * @param {{journalPath?: string, leaseMs?: number, beforeTakeover?: (lockPath: string) => void, afterLockWrite?: (lockPath: string) => void, io?: {fsync?: (fd: number, path: string) => void, rename?: (from: string, to: string) => void, fsyncDir?: (dir: string) => void}}} [opts]
      *   journalPath: file that makes approval_once counters durable and single-owner. Without
      *   it, approval_once rules are refused. leaseMs: lock lease (default LOCK_LEASE_MS).
      *   beforeTakeover: test hook, called after a lock is judged stale and before it is taken
      *   over (lets a test put a racer in that window). afterLockWrite: test hook, called after
-     *   our token is written to a freshly created lock and before ownership is re-checked.
+     *   our record is written to a freshly created lock and before ownership is re-checked.
+     *   io: test hook on the durable steps of journal writes, so a test can check their order or
+     *   make one fail: fsync(fd, path) and rename(from, to) run before the real step (a throw
+     *   stops it), fsyncDir(dir) stands in for the directory fsync.
      */
     constructor(opts = {}) {
         this.counts = new Map();
@@ -93,9 +143,22 @@ export class LocalLimiter {
         this.leaseMs = Number.isSafeInteger(opts.leaseMs) && opts.leaseMs > 0 ? opts.leaseMs : LOCK_LEASE_MS;
         this.beforeTakeover = typeof opts.beforeTakeover === "function" ? opts.beforeTakeover : null;
         this.afterLockWrite = typeof opts.afterLockWrite === "function" ? opts.afterLockWrite : null;
+        const io = opts.io ?? {};
+        this.io = {
+            fsync: typeof io.fsync === "function" ? (fd, path) => { io.fsync(fd, path); fsyncSync(fd); } : (fd) => fsyncSync(fd),
+            rename: typeof io.rename === "function" ? (from, to) => { io.rename(from, to); renameSync(from, to); } : renameSync,
+            // The fsyncDir hook replaces the directory fsync outright (Node on Windows cannot fsync
+            // a directory, so a test there could otherwise never reach compaction).
+            fsyncDir: typeof io.fsyncDir === "function" ? io.fsyncDir : fsyncDirectory,
+        };
         this.token = ownerToken();
+        this.id = JSON.parse(this.token).id;
         this.closed = false;
         this.timer = null;
+        /** The journal id this limiter has seen (header and .id file); null until the journal is open. */
+        this.journalId = null;
+        /** Whether the journal's directory can be fsynced here (compaction needs it). */
+        this.canSyncDir = false;
         /** Why approval_once rules are refused, or null when the journal is usable. */
         this.onceRefusal = this.journalPath ? null : "run_once_not_durable";
         this.lockPath = null;
@@ -109,16 +172,29 @@ export class LocalLimiter {
             this.onceRefusal = refusal;
             return;
         }
+        try {
+            this.io.fsyncDir(dirname(this.journalPath));
+            this.canSyncDir = true;
+        } catch {
+            this.canSyncDir = false;
+        }
         this.onceRefusal = this.loadJournal() ? null : "run_once_store_unreadable";
     }
 
-    /** True when the lock file holds this limiter's owner token. */
+    /** The lock record this limiter writes: its identity and a lease ending leaseMs from now. */
+    lockText() {
+        return JSON.stringify({ ...JSON.parse(this.token), expires: Date.now() + this.leaseMs });
+    }
+
+    /** True when the lock file names this limiter as holder AND its recorded lease is live. */
     ownsLock() {
+        let rec;
         try {
-            return readFileSync(this.journalPath + ".lock", "utf8") === this.token;
+            rec = parseLock(readFileSync(this.journalPath + ".lock", "utf8"));
         } catch {
             return false;
         }
+        return rec !== null && rec.id === this.id && rec.expires > Date.now();
     }
 
     /** Take the lock with O_EXCL, taking over a stale one atomically. Returns a refusal or null. */
@@ -138,14 +214,16 @@ export class LocalLimiter {
                     return "run_once_store_locked";
                 }
                 if (seen === null) continue; // released meanwhile: try O_EXCL again
-                const age = Date.now() - seen.mtimeMs;
-                if (!(age > this.leaseMs)) return "run_once_store_locked";
+                const rec = parseLock(seen);
+                // A lease that cannot be read is refused, never taken over (cannot tell is not stale).
+                if (rec === null) return "run_once_store_locked";
+                if (!(Date.now() > rec.expires)) return "run_once_store_locked";
                 if (this.beforeTakeover) this.beforeTakeover(lockPath);
-                if (!this.takeOverStale(lockPath, seen.text)) return "run_once_store_locked";
+                if (!this.takeOverStale(lockPath, seen)) return "run_once_store_locked";
                 continue;
             }
             try {
-                writeSync(fd, this.token);
+                writeSync(fd, this.lockText());
                 fsyncSync(fd);
             } catch {
                 return "run_once_store_unreadable";
@@ -153,7 +231,7 @@ export class LocalLimiter {
                 closeSync(fd);
             }
             if (this.afterLockWrite) this.afterLockWrite(lockPath);
-            // Re-check after O_EXCL: the lock must still hold our token (a racer cannot have
+            // Re-check after O_EXCL: the lock must still hold our record (a racer cannot have
             // moved it away and put its own in).
             if (!this.ownsLock()) return "run_once_store_locked";
             this.lockPath = lockPath;
@@ -191,8 +269,8 @@ export class LocalLimiter {
             }
             return true;
         }
-        // We moved a lock that is not the one judged stale (a racer's fresh lock). Put it back
-        // (link fails if a lock already stands there again) and do not take the journal.
+        // We moved a lock that is not the one judged stale (a racer's fresh lock, or a renewal).
+        // Put it back (link fails if a lock already stands there again) and do not take the journal.
         try {
             linkSync(claim, lockPath);
         } catch {
@@ -206,18 +284,23 @@ export class LocalLimiter {
         return false;
     }
 
-    /** Renew the lease (touch the lock) while this limiter still owns it; else give it up. */
+    /** Renew the recorded lease while this limiter still owns a live lease; else give it up. */
     heartbeat() {
         if (!this.lockPath) return;
         if (!this.ownsLock()) {
             this.dropLock();
             return;
         }
+        let fd;
         try {
-            const now = new Date();
-            utimesSync(this.lockPath, now, now);
+            fd = openSync(this.lockPath, "r+");
+            ftruncateSync(fd, 0);
+            writeSync(fd, this.lockText(), 0);
+            fsyncSync(fd);
         } catch {
             this.dropLock();
+        } finally {
+            if (fd !== undefined) closeSync(fd);
         }
     }
 
@@ -230,18 +313,62 @@ export class LocalLimiter {
         this.onceRefusal = "run_once_store_locked";
     }
 
-    /** Read the journal into the counters (max per key). Returns false when it is unreadable. */
+    /** Write `text` to a new file (O_EXCL) and fsync it, through the io hooks. */
+    writeNewFile(path, text) {
+        const fd = openSync(path, "wx");
+        try {
+            writeSync(fd, text);
+            this.io.fsync(fd, path);
+        } finally {
+            closeSync(fd);
+        }
+    }
+
+    /** Create a fresh journal (header line) and its .id file. Throws on any I/O error. */
+    createJournal() {
+        const id = randomBytes(16).toString("hex");
+        this.writeNewFile(this.journalPath, JSON.stringify({ journal: id }) + "\n");
+        if (this.canSyncDir) this.io.fsyncDir(dirname(this.journalPath));
+        this.writeNewFile(this.journalPath + ".id", id);
+        if (this.canSyncDir) this.io.fsyncDir(dirname(this.journalPath));
+        return id;
+    }
+
+    /**
+     * Read the journal into the counters (max per key). Creates it on first use. Returns false
+     * when it is unreadable, missing or replaced after one existed (never read as empty).
+     */
     loadJournal() {
         try {
-            if (existsSync(this.journalPath)) {
-                for (const line of readFileSync(this.journalPath, "utf8").split("\n")) {
-                    if (line === "") continue;
-                    const rec = JSON.parse(line);
-                    if (typeof rec?.k !== "string" || !rec.k.startsWith(ONCE_PREFIX) || !Number.isSafeInteger(rec.n) || rec.n < 0)
-                        throw new Error("bad journal record");
-                    this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));
-                }
+            const marker = readIfExists(this.journalPath + ".id");
+            if (marker !== null && !ID_RE.test(marker)) return false;
+            const text = readIfExists(this.journalPath);
+            if (text === null) {
+                // Absent: only a first use may create it. One existed (its id is kept beside it,
+                // or this limiter has seen it): refuse.
+                if (marker !== null || this.journalId !== null) return false;
+                this.journalId = this.createJournal();
+                return true;
             }
+            const lines = text.split("\n");
+            const header = JSON.parse(lines[0]);
+            const id = header?.journal;
+            if (typeof id !== "string" || !ID_RE.test(id)) throw new Error("journal header missing");
+            if (marker !== null && marker !== id) return false;
+            if (this.journalId !== null && this.journalId !== id) return false;
+            for (const line of lines.slice(1)) {
+                if (line === "") continue;
+                const rec = JSON.parse(line);
+                if (typeof rec?.k !== "string" || !rec.k.startsWith(ONCE_PREFIX) || !Number.isSafeInteger(rec.n) || rec.n < 0)
+                    throw new Error("bad journal record");
+                this.counts.set(rec.k, Math.max(rec.n, this.counts.get(rec.k) ?? 0));
+            }
+            if (marker === null) {
+                // A crash between creating the journal and its .id file: adopt the journal's own id.
+                this.writeNewFile(this.journalPath + ".id", id);
+                if (this.canSyncDir) this.io.fsyncDir(dirname(this.journalPath));
+            }
+            this.journalId = id;
             return true;
         } catch {
             return false;
@@ -296,10 +423,27 @@ export class LocalLimiter {
         const fd = openSync(this.journalPath, "a");
         try {
             writeSync(fd, entries.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""));
-            fsyncSync(fd);
+            this.io.fsync(fd, this.journalPath);
         } finally {
             closeSync(fd);
         }
+    }
+
+    /**
+     * Rewrite the journal to its header and the live counters: temp file, fsync, rename over the
+     * journal, fsync the directory. Throws on any I/O error (the caller refuses).
+     */
+    compactJournal() {
+        const tmp = this.journalPath + ".tmp";
+        try {
+            unlinkSync(tmp); // a temp file a crash left behind holds nothing we need
+        } catch (e) {
+            if (e?.code !== "ENOENT") throw e;
+        }
+        const live = [...this.counts].filter(([k]) => k.startsWith(ONCE_PREFIX));
+        this.writeNewFile(tmp, JSON.stringify({ journal: this.journalId }) + "\n" + live.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""));
+        this.io.rename(tmp, this.journalPath);
+        this.io.fsyncDir(dirname(this.journalPath));
     }
 
     /** Prune windows older than two days, at most once an hour. */
@@ -315,13 +459,12 @@ export class LocalLimiter {
             }
         }
         this.lastPruned = now;
-        // Compact the journal to the counters still live (write a new file, then rename over).
-        if (prunedOnce && this.journalPath && this.onceRefusal === null) {
+        // Compact the journal to the counters still live, crash safe (see compactJournal). Only
+        // where the directory can be fsynced, and only while the lock is still ours; otherwise the
+        // journal is kept whole (it stays correct, it only stays larger).
+        if (prunedOnce && this.journalPath && this.onceRefusal === null && this.journalId !== null && this.canSyncDir && this.ownsLock()) {
             try {
-                const tmp = this.journalPath + ".tmp";
-                const live = [...this.counts].filter(([k]) => k.startsWith(ONCE_PREFIX));
-                writeFileSync(tmp, live.map(([k, n]) => JSON.stringify({ k, n }) + "\n").join(""));
-                renameSync(tmp, this.journalPath);
+                this.compactJournal();
             } catch {
                 this.onceRefusal = "run_once_store_unreadable";
             }

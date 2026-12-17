@@ -13,7 +13,7 @@
 import { describe, it, expect } from "./expect.js";
 import { spawnSync } from "node:child_process";
 import { createServer as httpServer } from "node:http";
-import { readFileSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { handleLogin, handleMcp } from "../src/harness/mcp-server.js";
 import { loadHarnessConfig } from "../src/harness/config.js";
@@ -195,9 +195,8 @@ describe("T1.16 review gap 2: run once survives a restart and a second process, 
   it("a lock left by a process that is gone is taken over once its lease has lapsed", async () => {
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
     const path = journalPath();
-    writeFileSync(path + ".lock", `${dead} 0000000000000000`);
-    const lapsed = new Date(Date.now() - LOCK_LEASE_MS - 5_000);
-    utimesSync(path + ".lock", lapsed, lapsed);
+    // The lease is the expiry the lock records (never its mtime); this one lapsed a while ago.
+    writeFileSync(path + ".lock", JSON.stringify({ id: "d".repeat(32), host: "gone", pid: dead, start: 1, expires: Date.now() - LOCK_LEASE_MS - 5_000 }));
     const lim = durableLimiter(path);
     expect(await redeemApproval({ take: r => lim.take(r) }, approval())).toEqual({ ok: true });
     lim.close();
