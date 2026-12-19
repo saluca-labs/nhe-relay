@@ -15,13 +15,14 @@
 //
 // The relay has no dependencies, so there is nothing to vendor: installing is copying the
 // directory and running `node host/server.js` (Node 20+). The build refuses a module that
-// imports or requires anything but a relative path or a node: builtin (including require(),
-// createRequire() and same-line imports), because that would need the network; any load call
-// whose specifier is not a string literal (import(x)), because it cannot tell what it loads; and
-// a loader it cannot follow (a comment between import and its argument, require or
-// createRequire taken as a value). This is a text scan of the repository's own reviewed source,
-// not a JavaScript parser and not a sandbox: a loader built at run time (eval, new Function, a
-// computed name such as globalThis["req" + "uire"]) is not detected.
+// loads anything but a relative .js/.mjs path or a node: builtin, because that would need the
+// network. What a module loads is decided by tools/module-loads.mjs from the module's tokens
+// (comments, strings, template literals and regular expressions read as the language reads
+// them), never from a pattern over its text: every import, export ... from, import(), require
+// and createRequire must be in a listed form with a plain string literal, and a file that
+// cannot be fully classified is refused (review of PR #18 at aee4736f98db). It is not a
+// JavaScript parser and not a sandbox: a loader reached through a name computed at run time
+// is not detected. It checks the repository's own reviewed source.
 //
 // Fail closed: no key, or a key that is not Ed25519, means no artefact. The files are copied
 // first and hashed after the copy; the manifest is signed last; the finished artefact is then
@@ -33,76 +34,37 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, rmSyn
 import { basename, dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MANIFEST, SIGNATURE, SCHEMA, keyId, sha256File, verifyInstaller, isSafePath } from "./verify-installer.mjs";
+import { scanLoads, ScanRefusal } from "./module-loads.mjs";
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const ENTRY = "host/server.js";
 export const EXTRA_FILES = ["package.json", "LICENSE", "NOTICE", "Dockerfile"];
 
-const STATIC_IMPORT = /(?:^|[\n;])\s*(?:import|export)\s(?:[^;"']*?\sfrom\s+)?["']([^"']+)["']/g;
-const DYNAMIC_IMPORT = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
-const REQUIRE = /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
-const CREATE_REQUIRE_INLINE = /\bcreateRequire\s*\([^)]*\)\s*\(\s*["']([^"']+)["']\s*\)/g;
-const CREATE_REQUIRE_ASSIGN = /\b(?:const|let|var)\s+(\w+)\s*=\s*createRequire\s*\(/g;
-// A load call whose argument is not exactly one string literal: import(x), import(`./${n}`),
-// require(name), createRequire(...)(x). The build cannot tell what such a call loads, so it
-// refuses it (security review of PR #18 at a55821b38e2c: the literal-only scan missed import(x)).
-const LITERAL_ARG = `(?!["'][^"'\\n]*["']\\s*\\))`;
-const NON_LITERAL_LOAD = new RegExp(`(?:\\b(?:import|require)|\\bcreateRequire\\s*\\([^)]*\\))\\s*\\(\\s*${LITERAL_ARG}`);
+// A relative specifier the build follows: ./ or ../, plain path segments, a .js or .mjs file.
+// Anything else that starts with a dot (a query, a percent escape, a .json or .node file) is
+// refused, because the build would be guessing what the runtime resolves it to.
+export const RELATIVE_MODULE = /^\.\.?\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.m?js$/;
 
-/** The first load call in text whose specifier is not a string literal, or null when there is
- *  none. Covers import(), require(), createRequire() inline and a createRequire() variable. */
-export function nonLiteralLoad(text) {
-    const m = NON_LITERAL_LOAD.exec(text);
-    if (m) return m[0];
-    for (const a of text.matchAll(CREATE_REQUIRE_ASSIGN)) {
-        const c = new RegExp(`\\b${a[1]}\\s*\\(\\s*${LITERAL_ARG}`).exec(text);
-        if (c) return c[0];
+const REFUSAL = {
+    "non-literal": (rel, detail) => `${rel} loads a module whose specifier is not a string literal (${detail}); the build cannot tell what it would fetch`,
+    hidden: (rel, detail) => `${rel} uses a module loader in a form the build cannot follow (${detail}); call it directly with a string literal`,
+    unclassified: (rel, detail) => `${rel} cannot be fully classified (${detail}); the build refuses a file it cannot read token by token`,
+};
+
+/** The specifiers one module loads, with a scan refusal reworded to name the file. */
+function loadsOf(rel, text) {
+    try {
+        return scanLoads(text);
+    } catch (e) {
+        if (!(e instanceof ScanRefusal)) throw e;
+        throw new Error(REFUSAL[e.kind](rel, e.message));
     }
-    return null;
-}
-
-// A loader the scan cannot follow (security review 72c958bb2784 of PR #18): a comment between a
-// load keyword and its argument (import /*c*/ (x)), and require or createRequire used as a value
-// rather than called (const r = require; r(x), const r = module.require, f(createRequire)). The
-// names inside an import { ... } clause are cut first, so importing createRequire by name is fine.
-const COMMENT_AFTER_LOAD = /\b(?:import|require|createRequire)\s*\/[*/]/;
-const LOADER_AS_VALUE = /(?:[=(,:[?&|.{]|\breturn)\s*(?:require|createRequire)\b(?!\s*\()/;
-const IMPORT_CLAUSE = /\bimport\s*\{[^}]*\}/g;
-
-/** The first use of a loader in text that the scan cannot follow, or null when there is none:
- *  a comment between import/require/createRequire and its argument, or require/createRequire
- *  taken as a value (assigned, passed, returned, destructured, read as a property). */
-export function hiddenLoad(text) {
-    const c = COMMENT_AFTER_LOAD.exec(text);
-    if (c) return c[0];
-    const v = LOADER_AS_VALUE.exec(text.replace(IMPORT_CLAUSE, "import {}"));
-    if (v) return v[0];
-    return null;
-}
-
-/** Extract every module specifier from source text: static and dynamic imports, require() calls,
- *  and createRequire() results (inline or via a variable). Conservative: a false positive (flagging
- *  something that is not really a load) is safe; a false negative (missing one) is not.
- *  @returns {string[]} module specifiers found in the text */
-function extractSpecifiers(text) {
-    const specs = [];
-    for (const m of text.matchAll(STATIC_IMPORT)) specs.push(m[1]);
-    for (const m of text.matchAll(DYNAMIC_IMPORT)) specs.push(m[1]);
-    for (const m of text.matchAll(REQUIRE)) specs.push(m[1]);
-    for (const m of text.matchAll(CREATE_REQUIRE_INLINE)) specs.push(m[1]);
-    // createRequire assigned to a variable: const V = createRequire(...); then V("...") is a load.
-    for (const m of text.matchAll(CREATE_REQUIRE_ASSIGN)) {
-        const varName = m[1];
-        const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const callRe = new RegExp(`\\b${esc}\\s*\\(\\s*["']([^"']+)["']\\s*\\)`, "g");
-        for (const c of text.matchAll(callRe)) specs.push(c[1]);
-    }
-    return specs;
 }
 
 /**
- * Every module reachable from entry, following relative imports. Throws when a module imports a
- * bare specifier (a package that would have to be installed from the network) or leaves root.
+ * Every module reachable from entry, following relative imports. Throws when a module loads
+ * anything but a relative .js/.mjs path or a node: builtin (a package would have to be installed
+ * from the network), leaves root, or cannot be fully classified by tools/module-loads.mjs.
  * @returns {string[]} repo-relative forward-slash paths, sorted
  */
 export function collectModules(entry = ENTRY, root = ROOT) {
@@ -110,17 +72,12 @@ export function collectModules(entry = ENTRY, root = ROOT) {
     const visit = (rel) => {
         if (seen.has(rel)) return;
         seen.add(rel);
-        const text = readFileSync(join(root, rel), "utf8");
-        const hidden = hiddenLoad(text);
-        if (hidden !== null) throw new Error(`${rel} uses a module loader in a form the build cannot follow (${hidden.trim()}); call it directly with a string literal`);
-        const loose = nonLiteralLoad(text);
-        if (loose !== null) throw new Error(`${rel} loads a module whose specifier is not a string literal (${loose.trim()}); the build cannot tell what it would fetch`);
-        const specs = extractSpecifiers(text);
-        for (const spec of specs) {
+        for (const spec of loadsOf(rel, readFileSync(join(root, rel), "utf8"))) {
             if (spec.startsWith("node:")) continue;
             if (!spec.startsWith("./") && !spec.startsWith("../")) {
                 throw new Error(`${rel} imports "${spec}", which is not a relative module or a node: builtin; an offline install cannot fetch it`);
             }
+            if (!RELATIVE_MODULE.test(spec)) throw new Error(`${rel} imports "${spec}", which is not a plain relative path to a .js or .mjs file; the build cannot tell what it resolves to`);
             const next = normalize(join(dirname(rel), spec)).split("\\").join("/");
             if (next.startsWith("..")) throw new Error(`${rel} imports ${spec}, which leaves the repository`);
             visit(next);

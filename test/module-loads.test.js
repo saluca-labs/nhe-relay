@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Saluca Labs
+
+// T1.00a: the token scan behind the installer build's "nothing from the network" rule
+// (tools/module-loads.mjs), checked on its own: what the tokenizer makes of comments, strings,
+// template literals and regular expressions, what the classifier returns, and the kind of each
+// refusal. The same rules run through the build are in test/installer-imports.test.js.
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, META_PROPERTIES, LOADER_MODULE } from "../tools/module-loads.mjs";
+
+const P = ["left", "pad"].join("-");
+const Q = JSON.stringify(P);
+const kinds = (text) => tokenize(text).map((t) => `${t.t}:${t.v}`);
+/** The kind of the refusal scanLoads gives for text, or "accepted". */
+function kindOf(text) {
+    try {
+        scanLoads(text);
+        return "accepted";
+    } catch (e) {
+        assert.ok(e instanceof ScanRefusal, `${JSON.stringify(text)} threw ${e}`);
+        return e.kind;
+    }
+}
+
+describe("module-loads: tokenize", () => {
+    it("drops comments and white space, and tells the token kinds apart", () => {
+        assert.deepEqual(kinds("// c\nconst a = 1; /* b\n */ a.b?.c(`t`, 'x', 0x1Fn, .5, 1_000.5e-3);"), [
+            "id:const", "id:a", "punct:=", "num:1", "punct:;", "id:a", "punct:.", "id:b", "punct:?.", "id:c", "punct:(", "tpl:`t`", "punct:,", "str:'x'", "punct:,", "num:0x1Fn", "punct:,", "num:.5", "punct:,", "num:1_000.5e-3", "punct:)", "punct:;",
+        ]);
+        assert.deepEqual(kinds("a ? .5 : b?.5:c"), ["id:a", "punct:?", "num:.5", "punct::", "id:b", "punct:?", "num:.5", "punct::", "id:c"]);
+        assert.deepEqual(kinds("a >>>= b ** c ??= d"), ["id:a", "punct:>>>=", "id:b", "punct:**", "id:c", "punct:??=", "id:d"]);
+        assert.deepEqual(kinds("\u00e9t\u00e9 = $x + _y"), ["id:\u00e9t\u00e9", "punct:=", "id:$x", "punct:+", "id:_y"]);
+    });
+
+    it("reads a template literal chunk by chunk, with the code of each substitution as tokens", () => {
+        assert.deepEqual(kinds("`a ${b + `c ${d} e`} f ${{ g: 1 }.g} h`"), [
+            "tpl:`a ${", "id:b", "punct:+", "tpl:`c ${", "id:d", "tpl:} e`", "tpl:} f ${", "punct:{", "id:g", "punct::", "num:1", "punct:}", "punct:.", "id:g", "tpl:} h`",
+        ]);
+        assert.deepEqual(kinds("`\\` \\${x} $ {y}`"), ["tpl:`\\` \\${x} $ {y}`"]);
+        assert.equal(tokenize("`a ${b}`")[0].open, true);
+        assert.equal(tokenize("`a ${b}`")[2].open, false);
+    });
+
+    it("decides each slash from the token before it", () => {
+        const regexes = (text) => tokenize(text).filter((t) => t.t === "regex").map((t) => t.v);
+        assert.deepEqual(regexes("a = /x/g; b = c / d / e; f(/y/); [/z/]; g = h ? /i/ : /j/u;"), ["/x/g", "/y/", "/z/", "/i/", "/j/u"]);
+        assert.deepEqual(regexes("return /a/; typeof /b/; x = (1) / 2; y = z[0] / 2; w = 'q' / 2; v = `t` / 2; u = this / 2;"), ["/a/", "/b/"]);
+        assert.deepEqual(regexes("if (a) /b/.test(c); while (d) /e/.exec(f); for (;;) /g/.test(h); g(a) / b / c;"), ["/b/", "/e/", "/g/"]);
+        assert.deepEqual(regexes("o.if(a) / b / c; o?.return / 2 / 3; x = /[/\\]]\\//; y = `${/in tpl/}`; a /= 2;"), ["/[/\\]]\\//", "/in tpl/"]);
+        assert.deepEqual(regexes("/first/.test(x)"), ["/first/"]);
+        assert.deepEqual(kinds("a /= b"), ["id:a", "punct:/=", "id:b"]);
+    });
+
+    it("refuses what it cannot read, as unclassified, naming the line", () => {
+        const cases = [
+            ['const a = "x', /unterminated string at line 1/],
+            ["\n\nconst a = 'x\n';", /unterminated string at line 3/],
+            ["const a = `x ${1} y", /unterminated template literal at line 1/],
+            ["const a = `x ${1", /an unclosed "\$\{" at line 1/],
+            ["/* x", /unterminated comment at line 1/],
+            ["a = /x", /unterminated regular expression at line 1/],
+            ["a = /x\\", /unterminated regular expression at line 1/],
+            ["a\\u0062 = 1", /an identifier written with an escape at line 1/],
+            ["\\u0061 = 1", /an identifier written with an escape at line 1/],
+            ["a = 1 @ 2", /a character that is not JavaScript \(U\+0040\) at line 1/],
+            ["a = (1", /an unclosed "\(" at line 1/],
+            ["a = 1)", /an unbalanced "\)" at line 1/],
+            ["a = [1)", /an unbalanced "\)" at line 1/],
+            ["a = 1}", /an unbalanced "\}" at line 1/],
+            ["a = 3in", /a number the build cannot read at line 1/],
+            ["a++ / 2", /a slash after "\+\+" \(division or regular expression: not decided\) at line 1/],
+            ["{} /x/", /a slash after "\}"/],
+            ["let /x/", /a slash after "let"/],
+            ["a = /import/", /a loader word inside a regular expression literal at line 1/],
+            ["a = b /REQUIRE/i.c", null],
+        ];
+        for (const [text, why] of cases) {
+            if (why === null) {
+                assert.equal(tokenize(text).some((t) => t.t === "regex"), false, text);
+                continue;
+            }
+            assert.throws(() => tokenize(text), (e) => e instanceof ScanRefusal && e.kind === "unclassified" && why.test(e.message), text);
+        }
+    });
+});
+
+describe("module-loads: cook", () => {
+    it("reads the escapes a module may contain, and returns null for the rest", () => {
+        assert.equal(cook("plain"), "plain");
+        assert.equal(cook("req\\x75ire"), "require");
+        assert.equal(cook("\\u0072equire"), "require");
+        assert.equal(cook("\\u{72}equire"), "require");
+        assert.equal(cook("a\\\nb\\\r\nc"), "abc");
+        assert.equal(cook("\\n\\t\\\\\\'\\q\\0"), "\n\t\\'q\0");
+        for (const bad of ["\\x7", "\\xzz", "\\u12", "\\u{}", "\\u{110000}", "\\u{12", "\\1", "\\08", "\\"]) assert.equal(cook(bad), null, bad);
+    });
+});
+
+describe("module-loads: scanLoads", () => {
+    it("returns every specifier in source order, whatever the form", () => {
+        const text = [
+            'import "./a.js";',
+            'import b, { c } from "./b.js";',
+            'import * as d from "node:fs";',
+            'import { createRequire } from "node:module";',
+            'export * from "./e.js";',
+            'export { f } from "./f.js";',
+            'const g = await import("./g.js");',
+            "const rq = createRequire(import.meta.url);",
+            'const h = rq("./h.js");',
+            'const i = require("./i.js");',
+            'const j = createRequire(import.meta.url)("./j.js");',
+            "export { g, h, i, j };",
+        ].join("\n");
+        assert.deepEqual(scanLoads(text), ["./a.js", "./b.js", "node:fs", "node:module", "./e.js", "./f.js", "./g.js", "./i.js", "./j.js", "./h.js"]);
+        assert.deepEqual(scanLoads("export const a = 1;\n"), []);
+        assert.deepEqual(scanLoads(""), []);
+        assert.deepEqual(scanLoads(`import ${Q};`), [P], "a package is returned, not judged: the build judges it");
+    });
+
+    it("says why it refuses: non-literal, hidden or unclassified", () => {
+        assert.equal(kindOf("import(x);"), "non-literal");
+        assert.equal(kindOf('import("\\x2e/a.js");'), "non-literal");
+        assert.equal(kindOf("require(x);"), "non-literal");
+        assert.equal(kindOf("const r = require;"), "hidden");
+        assert.equal(kindOf("import.meta.resolve('./a.js');"), "hidden");
+        assert.equal(kindOf("eval('1');"), "hidden");
+        assert.equal(kindOf('const s = "createRequire";'), "hidden");
+        assert.equal(kindOf('import * as m from "node:module";'), "hidden");
+        assert.equal(kindOf('const m = await import("node:module");'), "hidden");
+        assert.equal(kindOf("const s = 'unterminated;"), "unclassified");
+        assert.equal(kindOf('const s = "\\u00zz";'), "unclassified");
+        assert.equal(kindOf('// all other methods require a valid bearer token\nconst x = require("./b.js");\n'), "accepted");
+        assert.equal(kindOf('import { createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");\n'), "accepted");
+        assert.equal(kindOf("export const u = import.meta.url;"), "accepted");
+    });
+
+    it("the names with a rule are the documented ones", () => {
+        assert.deepEqual(REFUSED_NAMES, ["eval", "Function", "getBuiltinModule"]);
+        assert.deepEqual(LOADER_NAMES, ["require", "createRequire", "eval", "Function", "getBuiltinModule"]);
+        assert.deepEqual(META_PROPERTIES, ["url", "dirname", "filename"]);
+        assert.equal(LOADER_MODULE, "node:module");
+        for (const name of REFUSED_NAMES) {
+            assert.equal(kindOf(`const a = ${name};`), "hidden", name);
+            assert.equal(kindOf(`const a = globalThis.${name};`), "hidden", name);
+        }
+        for (const name of LOADER_NAMES) assert.equal(kindOf(`const a = x[${JSON.stringify(name)}];`), "hidden", name);
+        for (const prop of META_PROPERTIES) assert.equal(kindOf(`const a = import.meta.${prop};`), "accepted", prop);
+    });
+});

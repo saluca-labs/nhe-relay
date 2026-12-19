@@ -1,13 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 
-// Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
-// one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Confirms the tests can fail: removes one guard at a time, runs the tests under `node --test`
+// and expects at least one of them to fail. Restores every file afterwards, even on error.
+//
+// Usage: node tools/guard-mutations.mjs [--from <n> --count <k>]
+//   exit 0  every mutant was killed
+//   exit 1  a mutant survived, a guard was not found, a run could not start, the tests do not
+//           pass before any guard is removed, or the overall time limit was reached
+//   exit 2  usage error
+//
+// Every run is bounded (Worker CI at aee4736f98db waited six hours on one planted fault that
+// left a test blocked for ever):
+//   - the tests are first run with no guard removed. They must pass, inside the per-mutant
+//     limit, or nothing below would mean anything and the step fails;
+//   - each mutant has a time limit. At the limit the whole process tree of its test run is
+//     killed, the mutant is reported as "killed (timeout)" and the runner moves on: a guard
+//     whose removal makes a test hang is a guard the tests notice;
+//   - the whole step has a time limit. Reaching it FAILS the step and names the mutant it was
+//     on;
+//   - cannot tell is never a pass: a test run that could not start is a failure, not a kill.
+//
+// To stay inside the limit, a mutant's test run stops at the first failing test, and the test
+// files that cover the mutated file are run first. Only when those do not fail is the whole
+// suite run, so a mutant is reported as survived only after `node --test` as a whole passed.
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { readFileSync, writeFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const MUTANTS = [
@@ -112,9 +133,6 @@ const MUTANTS = [
   { name: "installer I20: duplicate-path guard removed", file: "tools/verify-installer.mjs", from: 'if (seen.has(fold)) p.push({ path: f.path, reason: "listed twice in manifest" });', to: "" },
   { name: "installer I21: self-named control file guard removed", file: "tools/verify-installer.mjs", from: 'if (f.path === MANIFEST || f.path === SIGNATURE) p.push({ path: f.path, reason: "manifest names its own control file" });', to: "" },
   { name: "installer I22: Windows reserved names and trailing dots accepted", file: "tools/verify-installer.mjs", from: 'if (s.endsWith(".")) return false;\n        if (RESERVED.test(s)) return false;', to: "" },
-  { name: "installer I23: require() not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(REQUIRE)) specs.push(m[1]);", to: "" },
-  { name: "installer I24: createRequire inline not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_INLINE)) specs.push(m[1]);", to: "" },
-  { name: "installer I25: createRequire variable not scanned", file: "tools/build-installer.mjs", from: "for (const m of text.matchAll(CREATE_REQUIRE_ASSIGN)) {", to: "for (const m of []) {" },
   { name: "installer I26: malformed revocation list not refused", file: "tools/verify-installer.mjs", from: 'if (revoked === null) return refuse("(revocation list)", "revocation list is malformed or unreadable");', to: "" },
   { name: "installer I27: revoked key not refused", file: "tools/verify-installer.mjs", from: 'if (revoked.has(manifest.key_id)) return refuse(MANIFEST, "key is revoked");', to: "" },
   { name: "installer I28: anti-rollback check removed", file: "tools/verify-installer.mjs", from: "if (compareVersions(manifest.version, floor) < 0)", to: "if (false)" },
@@ -133,8 +151,6 @@ const MUTANTS = [
   { name: "installer I40: a manifest version that is not a version accepted", file: "tools/verify-installer.mjs", from: 'if (!isVersion(manifest.version)) return refuse(MANIFEST, "manifest version is not a valid version string");', to: "" },
   // I41, I42 and I45 guarded the logged opt-out, removed 2026-12-16 (Cristian, "2 go": security
   // checks are mandatory and fail closed; no opt-out flags). I46-I50 show the opt-out cannot return.
-  { name: "installer I43: a non-literal import() or require() accepted by the build", file: "tools/build-installer.mjs", from: "if (loose !== null) throw", to: "if (false) throw" },
-  { name: "installer I44: a non-literal call of a createRequire variable accepted", file: "tools/build-installer.mjs", from: "if (c) return c[0];", to: "" },
   { name: "installer I46: the removed skipRevocation option accepted again", file: "tools/verify-installer.mjs", from: "if (!OPTIONS.includes(k)) return refuse(", to: 'if (!OPTIONS.includes(k) && k !== "skipRevocation") return refuse(' },
   { name: "installer I47: the removed skipRollback option accepted again", file: "tools/verify-installer.mjs", from: "if (!OPTIONS.includes(k)) return refuse(", to: 'if (!OPTIONS.includes(k) && k !== "skipRollback") return refuse(' },
   { name: "installer I48: the removed --insecure-skip-* flags silently ignored", file: "tools/verify-installer.mjs", from: "log(`usage: ${a} was removed: key revocation and anti-rollback are mandatory and cannot be turned off`);\n            return 2;", to: "continue;" },
@@ -150,14 +166,62 @@ const MUTANTS = [
   { name: "installer I58: a non-Ed25519 trusted key loaded", file: "tools/verify-installer.mjs", from: 'if (key.asymmetricKeyType !== "ed25519") throw new Error(`trusted key is ${key.asymmetricKeyType}, not ed25519`);', to: "" },
   { name: "installer I59: a repeated value flag accepted (later value wins)", file: "tools/verify-installer.mjs", from: "if (given.has(a)) {", to: "if (false) {" },
   { name: "installer I60: version segments compared as Number", file: "tools/verify-installer.mjs", from: "const da = BigInt(pa[i] ?? 0);\n        const db = BigInt(pb[i] ?? 0);", to: "const da = Number(pa[i] ?? 0);\n        const db = Number(pb[i] ?? 0);" },
-  { name: "installer I61: a comment between a load keyword and its argument accepted", file: "tools/build-installer.mjs", from: "const c = COMMENT_AFTER_LOAD.exec(text);\n    if (c) return c[0];", to: "const c = null;" },
-  { name: "installer I62: require or createRequire taken as a value accepted", file: "tools/build-installer.mjs", from: "if (v) return v[0];", to: "" },
-  { name: "installer I63: the hidden-loader check not applied by the build", file: "tools/build-installer.mjs", from: "if (hidden !== null) throw", to: "if (false) throw" },
+  // I23-I25, I43, I44 and I61-I63 guarded the text scan that the review of PR #18 at aee4736f98db
+  // found signing a bare package import. They now remove the same guards from the token scan
+  // (tools/module-loads.mjs). I64-I89: one mutant per rule of that scan, each with its own test
+  // in test/installer-imports.test.js.
+  { name: "installer I23: require() not scanned", file: "tools/module-loads.mjs", from: '} else if (t.v === "require") {', to: '} else if (t.v === "require" && false) {' },
+  { name: "installer I24: createRequire inline not scanned", file: "tools/module-loads.mjs", from: 'add(k + 2, i);\n        } else if (id(i - 3, "const")', to: '} else if (id(i - 3, "const")' },
+  { name: "installer I25: createRequire variable not scanned", file: "tools/module-loads.mjs", from: "requireNames.add(T[i - 2].v);", to: "" },
+  { name: "installer I43: a non-literal import() accepted by the build", file: "tools/module-loads.mjs", from: 'if (!is(i + 2, "str") || !p(i + 3, ")")) refuse("non-literal", show(i));\n                add(i + 2, i);', to: 'if (is(i + 2, "str") && p(i + 3, ")")) add(i + 2, i);' },
+  { name: "installer I44: a non-literal call of require or of a createRequire variable accepted", file: "tools/module-loads.mjs", from: 'if (!is(k + 2, "str") || !p(k + 3, ")")) refuse("non-literal", show(k));\n        add(k + 2, k);', to: 'if (is(k + 2, "str") && p(k + 3, ")")) add(k + 2, k);' },
+  { name: "installer I61: block comments not skipped by the scan", file: "tools/module-loads.mjs", from: '} else if (c === "/" && text[i + 1] === "*") {', to: "} else if (false) {" },
+  { name: "installer I62: a createRequire result bound any other way accepted", file: "tools/module-loads.mjs", from: '} else hidden(i, "the result of createRequire is neither called with a string literal nor bound by const NAME = createRequire(...);");', to: "}" },
+  { name: "installer I63: a refused scan treated by the build as no loads", file: "tools/build-installer.mjs", from: "throw new Error(REFUSAL[e.kind](rel, e.message));", to: "return [];" },
+  { name: "installer I64: a side-effect import not classified", file: "tools/module-loads.mjs", from: 'if (is(i + 1, "str")) add(i + 1, i);', to: 'if (is(i + 1, "str")) continue;' },
+  { name: "installer I65: the specifier of an import clause not recorded", file: "tools/module-loads.mjs", from: "const at = add(k + 1, i);", to: "const at = specs.length;" },
+  { name: "installer I66: export * from not recorded", file: "tools/module-loads.mjs", from: 'if (!id(k, "from")) fail();\n            add(k + 1, i);', to: 'if (!id(k, "from")) fail();' },
+  { name: "installer I67: export { } from not recorded", file: "tools/module-loads.mjs", from: 'if (id(k + 1, "from")) add(k + 2, i);', to: "" },
+  { name: "installer I68: any property of import.meta accepted", file: "tools/module-loads.mjs", from: '|| !is(i + 4, "id") || !META_PROPERTIES.includes(T[i + 4].v)) hidden(', to: ") hidden(" },
+  { name: "installer I69: an escape inside a specifier accepted", file: "tools/module-loads.mjs", from: 'if (T[k].v.includes("\\\\")) refuse("non-literal", `an escape inside the specifier: ${show(from)}`);', to: "" },
+  { name: "installer I70: a name written with an escape skipped, not refused", file: "tools/module-loads.mjs", from: 'cannot(i, "an identifier written with an escape");', to: "i++;" },
+  { name: "installer I71: a loader word inside a regular expression literal accepted", file: "tools/module-loads.mjs", from: 'if (/import|require/i.test(v)) cannot(i, "a loader word inside a regular expression literal");', to: "" },
+  { name: "installer I72: a slash after } or ++ guessed, not refused", file: "tools/module-loads.mjs", from: 'if (prev.v === "}" || prev.v === "++" || prev.v === "--") cannot(', to: "if (false) cannot(" },
+  { name: "installer I73: a slash after a keyword guessed, not refused", file: "tools/module-loads.mjs", from: "if (UNDECIDED_BEFORE_SLASH.has(prev.v)) cannot(", to: "if (false) cannot(" },
+  { name: "installer I74: a slash after a property name read as a regular expression", file: "tools/module-loads.mjs", from: 'if (isProperty(T.length - 2)) return "div";', to: "" },
+  { name: "installer I75: a slash after a control statement read as a division", file: "tools/module-loads.mjs", from: 'if (prev.v === ")") return prev.ctl ? "regex" : "div";', to: 'if (prev.v === ")") return "div";' },
+  { name: "installer I76: code inside a template substitution not read", file: "tools/module-loads.mjs", from: '} else if (c === "$" && text[j + 1] === "{") {', to: "} else if (false) {" },
+  { name: "installer I77: a string literal that spells a loader name accepted", file: "tools/module-loads.mjs", from: 'if (LOADER_NAMES.includes(value)) hidden(i, "a string literal that spells a loader name (a computed access)");', to: "" },
+  { name: "installer I78: eval, Function and getBuiltinModule accepted", file: "tools/module-loads.mjs", from: "} else if (REFUSED_NAMES.includes(t.v)) {", to: "} else if (false) {" },
+  { name: "installer I79: node:module imported in any form accepted", file: "tools/module-loads.mjs", from: "if (!justCreateRequire) hidden(", to: "if (false) hidden(" },
+  { name: "installer I80: node:module loaded outside an import clause accepted", file: "tools/module-loads.mjs", from: "if (s === LOADER_MODULE && !loaderModuleOk.has(at)) refuse(", to: "if (false) refuse(" },
+  { name: "installer I81: createRequire imported under another name accepted", file: "tools/module-loads.mjs", from: 'items.every((it) => id(it.at, "createRequire") && !it.aliased)', to: 'items.every((it) => id(it.at, "createRequire"))' },
+  { name: "installer I82: a relative specifier that is not a plain .js path followed", file: "tools/build-installer.mjs", from: "if (!RELATIVE_MODULE.test(spec)) throw new Error(", to: "if (false) throw new Error(" },
+  { name: "installer I83: an unclosed bracket accepted", file: "tools/module-loads.mjs", from: "if (stack.length) cannot(", to: "if (false) cannot(" },
+  { name: "installer I84: a mismatched closing bracket accepted", file: "tools/module-loads.mjs", from: 'if (open.ch !== { ")": "(", "]": "[", "}": "{" }[v]) cannot(', to: "if (false) cannot(" },
+  { name: "installer I85: a string escape that cannot be read accepted", file: "tools/module-loads.mjs", from: 'if (value === null) refuse("unclassified", ', to: 'if (false) refuse("unclassified", ' },
+  { name: "installer I86: an import clause with no from accepted", file: "tools/module-loads.mjs", from: 'if (!id(k, "from")) fail();\n        const at', to: 'if (!id(k, "from")) return;\n        const at' },
+  { name: "installer I87: a character that is not JavaScript skipped, not refused", file: "tools/module-loads.mjs", from: "if (v === undefined) cannot(i, ", to: "if (v === undefined && ++i) continue;\n            if (false) cannot(i, " },
+  { name: "installer I88: require as a property not checked", file: "tools/module-loads.mjs", from: '} else if (t.v === "require") {', to: '} else if (t.v === "require" && !property) {' },
+  { name: "installer I89: a dynamic import's specifier not recorded", file: "tools/module-loads.mjs", from: 'add(i + 2, i);\n            } else if (p(i + 1, ".")) {', to: '} else if (p(i + 1, ".")) {' },
+  // G1-G5: the runner's own limits (Worker CI at aee4736f98db waited six hours on I57). The
+  // guard text is written in pieces so the first match in this file is the guard, not this list.
+  { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
+  { name: "runner G2: mutants run although the tests fail with no guard removed", file: "tools/guard-mutations.mjs", from: "if (why " + "!== null) {", to: "if (false) {" },
+  { name: "runner G3: the overall time limit not checked before a mutant", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n    const orig", to: "const orig" },
+  { name: "runner G4: the process tree left running at the time limit", file: "tools/guard-mutations.mjs", from: "timedOut = true;\n      stop();", to: "timedOut = true;" },
+  { name: "runner G5: a run cut short by the overall limit reported as a kill", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n      io.log(`killed (timeout)", to: "io.log(`killed (timeout)" },
+  { name: "runner G6: a suite run with no time left reported as a kill", file: "tools/guard-mutations.mjs", from: "result = " + '"no-time";', to: 'result = "timeout";' },
 ];
 
 // The runner below is split into small exported functions with its file and process access
 // passed in, so test/guard-mutations.test.js checks the runner itself under `node --test`
 // (the runner's mutation gate found that no test exercised this loop).
+
+/** Time limits, in milliseconds. perMutantMs bounds one mutant (its first test files and, when
+ *  those pass, the whole suite) and the run with no guard removed; overallMs bounds the step.
+ *  Worker CI must finish this step in under 45 minutes, so the step fails itself at 40. */
+export const LIMITS = Object.freeze({ perMutantMs: 5 * 60 * 1000, overallMs: 40 * 60 * 1000 });
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
 // line (a guard split over two lines) is still found.
@@ -182,16 +246,68 @@ export function failedCount(status, out) {
   return Number(failed[1]);
 }
 
+/** True when TAP output holds a failing test: a "not ok" line that is not marked TODO. A run
+ *  is stopped at the first one, because one failing test is all a kill needs. */
+export function sawFailure(out) {
+  return /^\s*not ok \d+(?!.*# TODO)/m.test(out);
+}
+
+/** What one test run says about a mutant: "cannot-tell" (the run could not start), "killed"
+ *  (a test failed), "timeout" (no result inside the limit) or "survived". */
+export function verdict(r) {
+  if (r.error) return "cannot-tell";
+  if (r.failedEarly) return "killed";
+  if (r.timedOut) return "timeout";
+  return failedCount(r.status, r.out) > 0 ? "killed" : "survived";
+}
+
+/** Why a run with no guard removed does not count as passing, or null when it does. */
+export function baselineProblem(r) {
+  if (r.error) return `the test run could not start (${r.error})`;
+  if (r.timedOut) return "the test run did not finish inside the per-mutant limit";
+  if (r.status !== 0) return `the test run exited ${r.status}`;
+  if (!/^# pass [1-9]/m.test(r.out) || !/^# fail 0$/m.test(r.out)) return "the test run did not report passing tests and zero failures";
+  return null;
+}
+
+const seconds = (ms) => Math.round(ms / 1000);
+
 /**
- * Apply each mutant in turn, run the tests, restore the file (even when the run throws).
+ * Check the tests pass untouched, then apply each mutant in turn, run the tests, restore the
+ * file (even when the run throws). Bounded: see LIMITS and the top of this file.
  * @param {{ name: string, file: string, from: string, to: string }[]} mutants
- * @param {{ read: (f: string) => string, write: (f: string, t: string) => void,
- *           runTests: () => { status: number|null, out: string }, log: (l: string) => void }} io
- * @returns {number} mutants not killed (survived or guard text not found)
+ * @param {{ read: (f: string) => string, write: (f: string, t: string) => void, now: () => number,
+ *           testsFor: (f: string) => string[], log: (l: string) => void,
+ *           hold?: (f: string, t: string) => void, release?: () => void,
+ *           runTests: (o: { files: string[]|null, timeoutMs: number, stopOnFail: boolean }) =>
+ *             Promise<{ status: number|null, out: string, timedOut: boolean, failedEarly: boolean, error: string|null }> }} io
+ * @param {{ limits?: { perMutantMs: number, overallMs: number }, note?: string }} [opts]
+ * @returns {Promise<number>} mutants not killed (survived, guard text not found, run could not
+ *   start, or not reached before the overall limit); 0 only when every one was killed
  */
-export function runMutants(mutants, io) {
+export async function runMutants(mutants, io, opts = {}) {
+  const limits = opts.limits ?? LIMITS;
+  const note = opts.note ? ` (${opts.note})` : "";
+  const started = io.now();
+  const deadline = started + limits.overallMs;
+
+  const base = await io.runTests({ files: null, timeoutMs: Math.min(limits.perMutantMs, limits.overallMs), stopOnFail: false });
+  const why = baselineProblem(base);
+  if (why !== null) {
+    io.log(`CANNOT TELL  baseline: with no guard removed, ${why}; no mutant was run`);
+    io.log(base.out.split("\n").slice(-12).join("\n"));
+    return Math.max(mutants.length, 1);
+  }
+  io.log(`baseline     the tests pass with no guard removed (${seconds(io.now() - started)} s)`);
+
   let bad = 0;
-  for (const m of mutants) {
+  for (const [i, m] of mutants.entries()) {
+    const overrun = () => {
+      io.log(`FAILED       overall time limit of ${seconds(limits.overallMs)} s reached at mutant ${i + 1} of ${mutants.length}: ${m.name}`);
+      io.log(`${bad + mutants.length - i} mutant(s) not killed${note}`);
+      return bad + mutants.length - i;
+    };
+    if (io.now() >= deadline) return overrun();
     const orig = io.read(m.file);
     const mutated = applyMutant(orig, m);
     if (mutated === null) {
@@ -199,48 +315,226 @@ export function runMutants(mutants, io) {
       bad++;
       continue;
     }
+    const mutantDeadline = Math.min(io.now() + limits.perMutantMs, deadline);
+    const first = io.testsFor(m.file);
+    let result = "survived";
+    let last = null;
     try {
+      io.hold?.(m.file, orig);
       io.write(m.file, mutated);
-      const r = io.runTests();
-      const n = failedCount(r.status, r.out);
-      if (n > 0) io.log(`killed       ${m.name}: ${n} test(s) failed`);
-      else {
-        io.log(`SURVIVED     ${m.name} (exit ${r.status})`);
-        io.log(r.out.split("\n").slice(-12).join("\n"));
-        bad++;
+      // The covering test files first; the whole suite only when they do not fail.
+      for (const files of first.length > 0 ? [first, null] : [null]) {
+        const budget = mutantDeadline - io.now();
+        if (budget <= 0) {
+          result = "no-time";
+          break;
+        }
+        last = await io.runTests({ files, timeoutMs: budget, stopOnFail: true });
+        result = verdict(last);
+        if (result !== "survived") break;
       }
     } finally {
       io.write(m.file, orig);
+      io.release?.();
+    }
+    if (result === "killed") {
+      const count = failedCount(last.status, last.out);
+      const named = /^\s*not ok \d+ - (.*)$/m.exec(last.out);
+      const which = named === null ? "a test failed" : `test "${named[1].trim()}" failed`;
+      io.log(`killed       ${m.name}: ${last.failedEarly ? `${which} (run stopped at the first failure)` : `${count} test(s) failed`}`);
+    } else if (result === "timeout") {
+      // Cut short by the step's own limit, the mutant was not given its time: that is not a kill.
+      if (io.now() >= deadline) return overrun();
+      io.log(`killed (timeout)  ${m.name}: no result within ${seconds(limits.perMutantMs)} s, process tree killed`);
+    } else if (result === "no-time") {
+      io.log(`CANNOT TELL  ${m.name}: its first tests passed and no time is left inside the per-mutant limit for the whole suite`);
+      bad++;
+    } else if (result === "cannot-tell") {
+      io.log(`CANNOT TELL  ${m.name}: the test run could not start (${last.error})`);
+      bad++;
+    } else {
+      io.log(`SURVIVED     ${m.name} (exit ${last.status})`);
+      io.log(last.out.split("\n").slice(-12).join("\n"));
+      bad++;
     }
   }
-  io.log(bad === 0 ? `all ${mutants.length} mutants killed` : `${bad} mutant(s) not killed`);
+  io.log(`time         ${seconds(io.now() - started)} s for ${mutants.length} mutants, limit ${seconds(limits.overallMs)} s`);
+  io.log(bad === 0 ? `all ${mutants.length} mutants killed${note}` : `${bad} mutant(s) not killed${note}`);
   return bad;
 }
 
 /** Set in every test run the runner starts, so a runner reached from inside one refuses. */
 export const CHILD_ENV = "NHE_GUARD_MUTATIONS_CHILD";
 
-/** Real file and process access. Each test run is marked with CHILD_ENV. */
-export function nodeIo(env = process.env) {
+/** Kill a process the runner started and everything under it. The run is started as the head
+ *  of its own process group (POSIX), so the group is killed; on Windows the tree is. */
+export function killTree(pid) {
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** How long to wait for a killed tree to close its pipes before reporting without it. */
+const CLOSE_GRACE_MS = 10 * 1000;
+
+/**
+ * Run a command with a time limit. At the limit, or at the first failing test when stopOnFail
+ * is set, the whole process tree is killed. Never rejects and never waits for ever: a command
+ * that cannot start resolves with error set. The run gets its own temporary directory, removed
+ * afterwards, so a killed test run leaves nothing behind.
+ * @param {{ env: Record<string, string|undefined>, timeoutMs: number, stopOnFail?: boolean, live?: { pid: number|null } }} o
+ * @returns {Promise<{ status: number|null, out: string, timedOut: boolean, failedEarly: boolean, error: string|null }>}
+ */
+export function runBounded(cmd, args, { env, timeoutMs, stopOnFail = false, live = { pid: null } }) {
+  return new Promise((done) => {
+    const scratch = mkdtempSync(join(tmpdir(), "nhe-guard-run-"));
+    let out = "";
+    let checked = 0;
+    let timedOut = false;
+    let failedEarly = false;
+    let settled = false;
+    let timer = null;
+    let grace = null;
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      live.pid = null;
+      try {
+        rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // a leftover temporary directory does not change the result
+      }
+      done({ status, out, timedOut, failedEarly, error });
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { env: { ...env, TMPDIR: scratch, TEMP: scratch, TMP: scratch }, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (e) {
+      finish(null, e.message);
+      return;
+    }
+    live.pid = child.pid ?? null;
+    const stop = () => {
+      if (grace !== null) return;
+      if (child.pid !== undefined) killTree(child.pid);
+      grace = setTimeout(() => finish(null, null), CLOSE_GRACE_MS);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
+    const onData = (d) => {
+      out += d;
+      const end = out.lastIndexOf("\n");
+      if (!stopOnFail || failedEarly || timedOut || end <= checked) return;
+      if (sawFailure(out.slice(checked, end))) {
+        failedEarly = true;
+        clearTimeout(timer);
+        stop();
+      }
+      checked = end;
+    };
+    child.stdout.setEncoding("utf8").on("data", onData);
+    child.stderr.setEncoding("utf8").on("data", onData);
+    child.on("error", (e) => finish(null, e.message));
+    child.on("close", (status) => finish(status, null));
+  });
+}
+
+/** Test files that take long enough to be left out of the default first run. */
+export const SLOW_TESTS = ["test/installer.test.js", "test/workspace-driver.test.js"];
+
+/** The test files that cover a mutated file, run before the whole suite. A file not named here
+ *  gets every test file but the slow ones. This only orders the work: a mutant these do not
+ *  kill still faces the whole suite. */
+export const FIRST_TESTS = {
+  "tools/verify-installer.mjs": ["test/installer.test.js"],
+  "tools/build-installer.mjs": ["test/installer-imports.test.js", "test/installer.test.js"],
+  "tools/module-loads.mjs": ["test/module-loads.test.js", "test/installer-imports.test.js"],
+  "tools/guard-mutations.mjs": ["test/guard-mutations.test.js"],
+  "host/workspace-driver.js": ["test/workspace-driver.test.js"],
+};
+
+/** The first test files for a mutated file, out of the test files that exist. A named file that
+ *  is missing is dropped: asking node --test for it would fail and look like a kill. */
+export function firstTests(file, existing) {
+  const named = FIRST_TESTS[file] ?? existing.filter((t) => !SLOW_TESTS.includes(t));
+  return named.filter((t) => existing.includes(t));
+}
+
+/** Real file and process access. Each test run is marked with CHILD_ENV. state records the
+ *  file that is mutated right now and the running test process, for the signal handler. */
+export function nodeIo(env = process.env, state = { held: null, live: { pid: null } }) {
+  const existing = () => readdirSync("test").filter((f) => f.endsWith(".test.js")).sort().map((f) => `test/${f}`);
   return {
+    state,
     read: (f) => readFileSync(f, "utf8"),
     write: (f, t) => writeFileSync(f, t),
-    runTests: () => {
-      const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...env, FORCE_COLOR: "0", NO_COLOR: "1", [CHILD_ENV]: "1" } });
-      return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
+    now: () => Date.now(),
+    testsFor: (file) => firstTests(file, existing()),
+    hold: (file, text) => {
+      state.held = { file, text };
     },
+    release: () => {
+      state.held = null;
+    },
+    runTests: ({ files, timeoutMs, stopOnFail }) =>
+      runBounded(process.execPath, ["--test", "--test-reporter=tap", ...(files ?? [])], { env: { ...env, FORCE_COLOR: "0", NO_COLOR: "1", [CHILD_ENV]: "1" }, timeoutMs, stopOnFail, live: state.live }),
     log: (l) => console.log(l),
   };
 }
 
+/** The mutants a command line asks for: all of them, or `--from <n> --count <k>` (n counted
+ *  from 1) for one slice, which the last line of the run then says. Throws on anything else. */
+export function selectMutants(argv, mutants) {
+  if (argv.length === 0) return { list: mutants, note: "" };
+  const number = (s) => (/^[1-9][0-9]*$/.test(s ?? "") ? Number(s) : null);
+  const from = argv[0] === "--from" ? number(argv[1]) : null;
+  const count = argv[2] === "--count" ? number(argv[3]) : null;
+  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [--from <n> --count <k>]");
+  const list = mutants.slice(from - 1, from - 1 + count);
+  return { list, note: `slice ${from} to ${from - 1 + list.length} of ${mutants.length}, not the whole list` };
+}
+
 /** CLI body: refuses inside a test run the runner started (no recursion), else 0 or 1. */
-export function main(env, mutants, io) {
+export async function main(env, mutants, io, opts = {}) {
   if (env[CHILD_ENV] === "1") throw new Error("guard-mutations refuses to run inside a test run it started");
-  return runMutants(mutants, io) === 0 ? 0 : 1;
+  return (await runMutants(mutants, io, opts)) === 0 ? 0 : 1;
 }
 
 export { MUTANTS };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  process.exitCode = main(process.env, MUTANTS, nodeIo());
+  let picked = null;
+  try {
+    picked = selectMutants(process.argv.slice(2), MUTANTS);
+  } catch (e) {
+    console.log(e.message);
+    process.exitCode = 2;
+  }
+  if (picked !== null) {
+    const io = nodeIo();
+    // Stopped from outside (a cancelled CI job, Ctrl-C): kill the test run and put the mutated
+    // file back before leaving, so a cancelled run never leaves a guard removed.
+    for (const signal of ["SIGINT", "SIGTERM"]) {
+      process.on(signal, () => {
+        if (io.state.live.pid !== null) killTree(io.state.live.pid);
+        if (io.state.held !== null) writeFileSync(io.state.held.file, io.state.held.text);
+        process.exit(1);
+      });
+    }
+    process.exitCode = await main(process.env, picked.list, io, { note: picked.note });
+  }
 }

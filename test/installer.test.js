@@ -14,7 +14,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer as netServer } from "node:net";
-import { buildInstaller, collectModules, nonLiteralLoad, hiddenLoad, checkSourceCommit, main as buildMain } from "../tools/build-installer.mjs";
+import { buildInstaller, collectModules, checkSourceCommit, main as buildMain } from "../tools/build-installer.mjs";
 import { verifyInstaller, loadPublicKey, keyId, compareVersions, parseRevocationList, isVersion, OPTIONS, VALUE_FLAGS, entryKind, diskProblems, main as verifyMain } from "../tools/verify-installer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -449,14 +449,6 @@ describe("build-installer: fails closed", () => {
         assert.deepEqual(collectModules("host/server.js", root), ["host/a.js", "host/b.js", "host/server.js"]);
     });
 
-    it("nonLiteralLoad: names the call for each non-literal form, null for literal ones", () => {
-        assert.equal(nonLiteralLoad("import(x)"), "import(");
-        assert.equal(nonLiteralLoad("const rq = createRequire(u);\nrq(p)"), "rq(");
-        assert.equal(nonLiteralLoad('const rq = createRequire(u);\nrq("./b.js")'), null);
-        assert.equal(nonLiteralLoad('import("./a.js"); require("./b.js")'), null);
-        assert.equal(collectModules().includes("host/server.js"), true, "the relay's own modules have no non-literal load");
-    });
-
     it("a failure after the output was created removes it: no half-written artefact", async () => {
         const root = mkdtempSync(join(work, "src-"));
         mkdirSync(join(root, "host"));
@@ -766,6 +758,9 @@ describe("verifyInstaller: revocation and anti-rollback are mandatory", () => {
     });
 });
 
+/** How long the verifier may take on an artefact that holds a FIFO before the test fails. */
+const FIFO_LIMIT_MS = 20000;
+
 /** Rewrite dir's manifest with edit (on the parsed object, or raw bytes when edit returns a
  *  Buffer) and sign the result with the trusted key, so only the guard under test can refuse. */
 function resign(dir, edit) {
@@ -850,9 +845,16 @@ describe("verify-installer: guards named by review 72c958bb2784", () => {
             m.files.push({ path: "pipe", bytes: 0, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
             m.files.sort((a, b) => (a.path < b.path ? -1 : 1));
         });
-        const r = await verifyInstaller(dir, key(), OPTS);
-        assert.equal(r.ok, false);
-        assert.ok(r.problems.some((p) => p.path === "pipe" && p.reason === "is not a regular file"), JSON.stringify(r.problems));
+        // The verifier runs in a child with a time limit, never in this process: a verifier that
+        // opens the FIFO blocks for ever on the open (no writer ever comes), and a blocked read
+        // in this process would hang the whole test run instead of failing it. That is what
+        // stopped Worker CI at aee4736f98db on planted fault I57. Killed at the limit, the child
+        // has no exit status, so the assertion below fails within seconds.
+        const c = spawnSync(process.execPath, [VERIFY, dir, ...POLICY, "--pubkey", pubPath], { encoding: "utf8", timeout: FIFO_LIMIT_MS, killSignal: "SIGKILL" });
+        assert.equal(c.error, undefined, `the verifier did not finish in ${FIFO_LIMIT_MS} ms: it opened the FIFO (${c.error?.code})`);
+        assert.equal(c.status, 1, c.stdout + c.stderr);
+        assert.match(c.stdout, /^REFUSED pipe: is not a regular file$/m);
+        assert.doesNotMatch(c.stdout, /^OK /m);
     });
 
     it("CLI: a --pubkey that is not Ed25519 (RSA) is a usage refusal, exit 2, naming the key type", async () => {
@@ -926,16 +928,6 @@ describe("build-installer: loader forms the scan cannot follow (review 72c958bb2
             writeFileSync(join(root, "host", "a.js"), text);
             assert.throws(() => collectModules("host/server.js", root), /host\/a\.js (uses a module loader in a form the build cannot follow|loads a module whose specifier is not a string literal)/, text);
         }
-        for (const text of forms.filter((t) => !t.includes("module.require(process"))) assert.notEqual(hiddenLoad(text), null, text);
-    });
-
-    it("hiddenLoad: null for direct literal calls, createRequire imported by name, and prose that says require", () => {
-        assert.equal(hiddenLoad('import { readFileSync, createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");\n'), null);
-        assert.equal(hiddenLoad('const x = require("./b.js");\n// all other methods require a valid bearer token\n'), null);
-        assert.equal(hiddenLoad('export const a = await import("./b.js");\n'), null);
-        assert.equal(hiddenLoad("const r = require;"), "= require");
-        assert.equal(hiddenLoad("import /*c*/ (x)"), "import /*");
-        assert.deepEqual(collectModules().length > 0, true, "the relay's own modules use no hidden loader");
     });
 });
 
