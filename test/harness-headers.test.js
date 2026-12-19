@@ -58,9 +58,10 @@ describe("planted credentials do not reach an upstream", () => {
       token_ttl_sec: 3600,
       employees: [{ id: "emp-001", entity_id: "agent-emp-001", credential: "EMP_001_KEY", grants: ["soul.*", "knowledge.*", "tiresias.*"] }],
       soul: { url: "https://soul-svc.test/mcp", secret: "SOUL_KEY", timeout_ms: 2000 },
-      tiresias: { url: "https://tiresias.test/api", secret: "TIRESIAS_KEY", agent: "acme", timeout_ms: 1000 }
+      tiresias: { url: "https://tiresias.test/api", secret: "TIRESIAS_KEY", agent: "acme", timeout_ms: 1000 },
+    approval: { url: "https://tiresias.test/cp/enterprise/approval", secret: "TIRESIAS_KEY", signing_key: "APPROVAL_SIGNING_KEY", agent: "acme", timeout_ms: 1000 }
     });
-    const env = { RELAY_ENABLED: "yes", RELAY_HMAC_KEY: HMAC, EMP_001_KEY: "emp-secret-001", SOUL_KEY: "soul-secret", TIRESIAS_KEY: TEST_RELAY_CREDENTIAL };
+    const env = { RELAY_ENABLED: "yes", RELAY_HMAC_KEY: HMAC, EMP_001_KEY: "emp-secret-001", SOUL_KEY: "soul-secret", TIRESIAS_KEY: TEST_RELAY_CREDENTIAL, APPROVAL_SIGNING_KEY: "test-approval-signing-key" };
     const { token } = await issueToken(HMAC, { employeeId: "emp-001", entityId: "agent-emp-001", ttlSec: 3600, now: NOW });
     const seen = [];
     const fetcher = async (url, init) => {

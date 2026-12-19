@@ -29,6 +29,8 @@ const PIN = JSON.parse(read("PIN.json"));
 const HMAC = "test-only-hmac-key-0123456789abcdef0123456789";
 const NOW = 1_700_000_000_000;
 const TURL = "https://tiresias.test/cp/enterprise/decision";
+const APR_ID = ["apr_", "0123456789abcdef"].join("");
+const AURL = "https://tiresias.test/cp/enterprise/approval";
 const CONTRACT = "tiresias.enterprise.decision/v2";
 const DECISION_PATH = "/cp/enterprise/decision";
 const DECISION_CASES = GOLDEN.cases.filter(c => !c.request || (c.request.endpoint ?? DECISION_PATH) === DECISION_PATH);
@@ -38,10 +40,11 @@ function cfg() {
     enabled: true,
     employees: [{ id: "agent-007", entity_id: "acme-ent", credential: "EMP_KEY", grants: ["soul.*", "knowledge.recall", "tiresias.policy_check"] }],
     soul: { url: "https://soul.test/mcp", secret: "SOUL_KEY" },
-    tiresias: { url: TURL, secret: "TIRESIAS_RELAY_CREDENTIAL", agent: "acme", timeout_ms: 1000 }
+    tiresias: { url: TURL, secret: "TIRESIAS_RELAY_CREDENTIAL", agent: "acme", timeout_ms: 1000 },
+    approval: { url: "https://tiresias.test/cp/enterprise/approval", secret: "TIRESIAS_RELAY_CREDENTIAL", signing_key: "APPROVAL_SIGNING_KEY", agent: "acme", timeout_ms: 1000 }
   };
 }
-const env = () => ({ RELAY_ENABLED: "yes", RELAY_HMAC_KEY: HMAC, EMP_KEY: "emp-secret", SOUL_KEY: "soul-secret", TIRESIAS_RELAY_CREDENTIAL: TEST_RELAY_CREDENTIAL });
+const env = () => ({ RELAY_ENABLED: "yes", RELAY_HMAC_KEY: HMAC, EMP_KEY: "emp-secret", SOUL_KEY: "soul-secret", TIRESIAS_RELAY_CREDENTIAL: TEST_RELAY_CREDENTIAL, APPROVAL_SIGNING_KEY: "test-approval-signing-key" });
 
 const soulOk = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: false, content: [{ type: "text", text: "ok" }], structuredContent: { passages: [] } } });
 
@@ -54,9 +57,13 @@ function world(answer) {
       if (answer === "unreachable") throw new TypeError("fetch failed");
       return new Response(JSON.stringify(answer.body ?? {}), { status: answer.status, headers: { "content-type": "application/json" } });
     }
+    if (url === AURL) {
+      if (answer === "unreachable") throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({ contract: "tiresias.enterprise.approval/v1", approval_id: APR_ID, status: "pending", reason: "supervised" }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     return new Response(soulOk, { status: 200, headers: { "content-type": "application/json" } });
   };
-  return { fetcher, calls, backendCalls: () => calls.filter(c => c.url !== TURL) };
+  return { fetcher, calls, backendCalls: () => calls.filter(c => c.url !== TURL && c.url !== AURL) };
 }
 
 async function session(w, harness, e = env()) {
