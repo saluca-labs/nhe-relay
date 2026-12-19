@@ -431,7 +431,7 @@ describe("guard-mutations: main and the real list", () => {
     });
 
     it("every entry in the real list names a guard that is present in its file, and changes it", { skip: underRunner && "inside a guard-mutations run" }, () => {
-        assert.ok(G.MUTANTS.length > 80, `only ${G.MUTANTS.length} mutants`);
+        assert.ok(G.MUTANTS.length > 100, `only ${G.MUTANTS.length} mutants`);
         const names = new Set();
         for (const m of G.MUTANTS) {
             assert.equal(names.has(m.name), false, `duplicate mutant name ${m.name}`);

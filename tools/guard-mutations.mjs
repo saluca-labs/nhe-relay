@@ -111,6 +111,38 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  // I23-I25, I43, I44 and I61-I63 guarded the text scan that the review of PR #18 at aee4736f98db
+  // found signing a bare package import. They now remove the same guards from the token scan
+  // (tools/module-loads.mjs). I64-I89: one mutant per rule of that scan, each with its own test
+  // in test/installer-imports.test.js.
+  { name: "installer I23: require() not scanned", file: "tools/module-loads.mjs", from: '} else if (t.v === "require") {', to: '} else if (t.v === "require" && false) {' },
+  { name: "installer I24: createRequire inline not scanned", file: "tools/module-loads.mjs", from: 'add(k + 2, i);\n        } else if (id(i - 3, "const")', to: '} else if (id(i - 3, "const")' },
+  { name: "installer I25: createRequire variable not scanned", file: "tools/module-loads.mjs", from: "requireNames.add(T[i - 2].v);", to: "" },
+  { name: "installer I43: a non-literal import() accepted by the build", file: "tools/module-loads.mjs", from: 'if (!is(i + 2, "str") || !p(i + 3, ")")) refuse("non-literal", show(i));\n                add(i + 2, i);', to: 'if (is(i + 2, "str") && p(i + 3, ")")) add(i + 2, i);' },
+  { name: "installer I44: a non-literal call of require or of a createRequire variable accepted", file: "tools/module-loads.mjs", from: 'if (!is(k + 2, "str") || !p(k + 3, ")")) refuse("non-literal", show(k));\n        add(k + 2, k);', to: 'if (is(k + 2, "str") && p(k + 3, ")")) add(k + 2, k);' },
+  { name: "installer I61: block comments not skipped by the scan", file: "tools/module-loads.mjs", from: '} else if (c === "/" && text[i + 1] === "*") {', to: "} else if (false) {" },
+  { name: "installer I64: a side-effect import not classified", file: "tools/module-loads.mjs", from: 'if (is(i + 1, "str")) add(i + 1, i);', to: 'if (is(i + 1, "str")) continue;' },
+  { name: "installer I65: the specifier of an import clause not recorded", file: "tools/module-loads.mjs", from: "const at = add(k + 1, i);", to: "const at = specs.length;" },
+  { name: "installer I66: export * from not recorded", file: "tools/module-loads.mjs", from: 'if (!id(k, "from")) fail();\n            add(k + 1, i);', to: 'if (!id(k, "from")) fail();' },
+  { name: "installer I67: export { } from not recorded", file: "tools/module-loads.mjs", from: 'if (id(k + 1, "from")) add(k + 2, i);', to: "" },
+  { name: "installer I68: any property of import.meta accepted", file: "tools/module-loads.mjs", from: '|| !is(i + 4, "id") || !META_PROPERTIES.includes(T[i + 4].v)) hidden(', to: ") hidden(" },
+  { name: "installer I69: an escape inside a specifier accepted", file: "tools/module-loads.mjs", from: 'if (T[k].v.includes("\\\\")) refuse("non-literal", `an escape inside the specifier: ${show(from)}`);', to: "" },
+  { name: "installer I70: a name written with an escape skipped, not refused", file: "tools/module-loads.mjs", from: 'cannot(i, "an identifier written with an escape");', to: "i++;" },
+  { name: "installer I71: a loader word inside a regular expression literal accepted", file: "tools/module-loads.mjs", from: 'if (/import|require/i.test(v)) cannot(i, "a loader word inside a regular expression literal");', to: "" },
+  { name: "installer I72: a slash after } or ++ guessed, not refused", file: "tools/module-loads.mjs", from: 'if (prev.v === "}" || prev.v === "++" || prev.v === "--") cannot(', to: "if (false) cannot(" },
+  { name: "installer I73: a slash after a keyword guessed, not refused", file: "tools/module-loads.mjs", from: "if (UNDECIDED_BEFORE_SLASH.has(prev.v)) cannot(", to: "if (false) cannot(" },
+  { name: "installer I74: a slash after a property name read as a regular expression", file: "tools/module-loads.mjs", from: 'if (isProperty(T.length - 2)) return "div";', to: "" },
+  { name: "installer I75: a slash after a control statement read as a division", file: "tools/module-loads.mjs", from: 'if (prev.v === ")") return prev.ctl ? "regex" : "div";', to: 'if (prev.v === ")") return "div";' },
+  { name: "installer I76: code inside a template substitution not read", file: "tools/module-loads.mjs", from: '} else if (c === "$" && text[j + 1] === "{") {', to: "} else if (false) {" },
+  { name: "installer I77: a string literal that spells a loader name accepted", file: "tools/module-loads.mjs", from: 'if (LOADER_NAMES.includes(value)) hidden(i, "a string literal that spells a loader name (a computed access)");', to: "" },
+  { name: "installer I78: eval, Function and getBuiltinModule accepted", file: "tools/module-loads.mjs", from: "} else if (REFUSED_NAMES.includes(t.v)) {", to: "} else if (false) {" },
+  { name: "installer I79: node:module imported in any form accepted", file: "tools/module-loads.mjs", from: "if (!justCreateRequire) hidden(", to: "if (false) hidden(" },
+  { name: "installer I80: node:module loaded outside an import clause accepted", file: "tools/module-loads.mjs", from: "if (s === LOADER_MODULE && !loaderModuleOk.has(at)) refuse(", to: "if (false) refuse(" },
+  { name: "installer I83: an unclosed bracket accepted", file: "tools/module-loads.mjs", from: "if (stack.length) cannot(", to: "if (false) cannot(" },
+  { name: "installer I84: a mismatched closing bracket accepted", file: "tools/module-loads.mjs", from: 'if (open.ch !== { ")": "(", "]": "[", "}": "{" }[v]) cannot(', to: "if (false) cannot(" },
+  { name: "installer I85: a string escape that cannot be read accepted", file: "tools/module-loads.mjs", from: 'if (value === null) refuse("unclassified", ', to: 'if (false) refuse("unclassified", ' },
+  { name: "installer I87: a character that is not JavaScript skipped, not refused", file: "tools/module-loads.mjs", from: "if (v === undefined) cannot(i, ", to: "if (v === undefined && ++i) continue;\n            if (false) cannot(i, " },
+  { name: "installer I89: a dynamic import's specifier not recorded", file: "tools/module-loads.mjs", from: 'add(i + 2, i);\n            } else if (p(i + 1, ".")) {', to: '} else if (p(i + 1, ".")) {' },
   // G1-G5: the runner's own limits (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
