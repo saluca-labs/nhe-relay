@@ -457,8 +457,8 @@ export function runBounded(cmd, args, { env, timeoutMs, stopOnFail = false, live
 export const SLOW_TESTS = ["test/installer.test.js", "test/workspace-driver.test.js"];
 
 /** The test files that cover a mutated file, run before the whole suite. A file not named here
- *  gets every test file but the slow ones. This only orders the work: a mutant these do not
- *  kill still faces the whole suite. */
+ *  gets the fast test files whose text names it ("/relay.js"), or every fast one when none
+ *  does. This only orders the work: a mutant these do not kill still faces the whole suite. */
 export const FIRST_TESTS = {
   "tools/verify-installer.mjs": ["test/installer.test.js"],
   "tools/build-installer.mjs": ["test/installer-imports.test.js", "test/installer.test.js"],
@@ -469,9 +469,12 @@ export const FIRST_TESTS = {
 
 /** The first test files for a mutated file, out of the test files that exist. A named file that
  *  is missing is dropped: asking node --test for it would fail and look like a kill. */
-export function firstTests(file, existing) {
-  const named = FIRST_TESTS[file] ?? existing.filter((t) => !SLOW_TESTS.includes(t));
-  return named.filter((t) => existing.includes(t));
+export function firstTests(file, existing, text = null) {
+  if (FIRST_TESTS[file]) return FIRST_TESTS[file].filter((t) => existing.includes(t));
+  const fast = existing.filter((t) => !SLOW_TESTS.includes(t));
+  const base = file.includes("/") ? file.slice(file.lastIndexOf("/")) : file;
+  const near = text === null ? [] : fast.filter((t) => text(t).includes(base));
+  return near.length > 0 ? near : fast;
 }
 
 /** Real file and process access. Each test run is marked with CHILD_ENV. state records the
@@ -483,7 +486,7 @@ export function nodeIo(env = process.env, state = { held: null, live: { pid: nul
     read: (f) => readFileSync(f, "utf8"),
     write: (f, t) => writeFileSync(f, t),
     now: () => Date.now(),
-    testsFor: (file) => firstTests(file, existing()),
+    testsFor: (file) => firstTests(file, existing(), (t) => readFileSync(t, "utf8")),
     hold: (file, text) => {
       state.held = { file, text };
     },

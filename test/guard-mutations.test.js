@@ -365,6 +365,16 @@ describe("guard-mutations: which tests run first, and slices", () => {
         assert.deepEqual(G.firstTests("src/relay.js", existing), ["test/a.test.js", "test/installer-imports.test.js", "test/module-loads.test.js", "test/z.test.js"]);
         assert.deepEqual(G.firstTests("tools/verify-installer.mjs", ["test/a.test.js"]), []);
         assert.deepEqual(G.firstTests("host/workspace-driver.js", existing), ["test/workspace-driver.test.js"]);
+        // A file the table does not name: the fast test files whose text names it come first
+        // (a full run of 171 mutants did not fit the step's limit without this); when none
+        // does, or the text cannot be read, every fast file as before.
+        const text = (t) => (t === "test/z.test.js" ? 'import "../src/relay.js";' : t === "test/installer.test.js" ? "relay.js" : "");
+        assert.deepEqual(G.firstTests("src/relay.js", existing, text), ["test/z.test.js"]);
+        assert.deepEqual(G.firstTests("src/harness/relay.js", existing, text), ["test/z.test.js"]);
+        assert.deepEqual(G.firstTests("src/other.js", existing, text), ["test/a.test.js", "test/installer-imports.test.js", "test/module-loads.test.js", "test/z.test.js"]);
+        assert.deepEqual(G.firstTests("tools/verify-installer.mjs", existing, text), ["test/installer.test.js"]);
+        const near = G.nodeIo({}).testsFor("src/cors.js");
+        assert.ok(near.includes("test/units.test.js") && !near.includes("test/chain.test.js") && near.length < 6, near.join(" "));
         assert.deepEqual(G.SLOW_TESTS, ["test/installer.test.js", "test/workspace-driver.test.js"]);
         // Every file the table names exists in this repository.
         const real = G.nodeIo({}).testsFor;
