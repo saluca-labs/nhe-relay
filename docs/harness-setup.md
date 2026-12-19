@@ -3,8 +3,9 @@
 This guide shows how to connect an employee AI coding harness to the customer relay, which
 brokers soul-svc (memory, identity, session), Asphodel knowledge, and Tiresias policy.
 
-Every model call is decided by Tiresias. Every turn is receipted (the relay issues a chained
-HMAC receipt for each tool call). The relay keeps no state of its own: the token is stateless, the
+Every call a harness makes to a relay tool is decided by Tiresias and receipted (the relay issues a
+chained HMAC receipt for each tool call). The harness's own model calls are outside this path: it
+sends them straight to its model provider, so the relay does not see, decide or receipt them. The relay keeps no state of its own: the token is stateless, the
 receipt is verifiable without storing content. The one write it makes is the task walkthrough
 (`soul.walkthrough`, D21 item 1), which it stores in the configured soul-svc only when that soul-svc
 is local (docs/walkthrough-t3.05.md).
