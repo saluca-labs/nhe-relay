@@ -176,6 +176,22 @@ describe("module-loads: scanLoads", () => {
         for (const text of refused) assert.equal(kindOf(text), "hidden", text);
     });
 
+    it("a createRequire variable never leaves its file: no export, so every call to it is scanned here", () => {
+        // C2 audit of PR #22 at 59b158346d33: with `export const rq = createRequire(...)` accepted,
+        // another file's `import { rq } from "./a.js"; rq("left-pad")` scans as only ["./a.js"].
+        const head = 'import { createRequire } from "node:module";\n';
+        const refused = [
+            "export const rq = createRequire(import.meta.url);",
+            "export const require = createRequire(import.meta.url);",
+            "const rq = createRequire(import.meta.url);\nexport { rq };",
+            "const rq = createRequire(import.meta.url);\nexport { rq as load };",
+            "const rq = createRequire(import.meta.url);\nexport default rq;",
+            "export let rq = createRequire(import.meta.url);",
+        ];
+        for (const text of refused) assert.equal(kindOf(head + text), "hidden", text);
+        assert.equal(kindOf(head + 'const rq = createRequire(import.meta.url);\nexport const x = rq("./x.js");'), "accepted");
+    });
+
     it("constructor is accepted only as a method definition, never as a reach to the Function constructor", () => {
         assert.equal(CONSTRUCTOR, "constructor");
         const accepted = [

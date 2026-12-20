@@ -22,7 +22,9 @@
 //   createRequire     imported by name from node:module, or called and the result either
 //                     called at once with one string literal or bound by
 //                     `const NAME = createRequire(...);`. Every later NAME must then be
-//                     NAME("x").
+//                     NAME("x"). NAME may not be exported (export const NAME = ..., or
+//                     export { NAME } / export default NAME, which are uses not called),
+//                     because its calls in another file would not be scanned.
 //   eval, Function, getBuiltinModule      refused wherever the name appears.
 //   constructor       accepted only as a method definition: the word not after ., ?. or #,
 //                     followed by "(". Any other use (x.constructor, { constructor: F } = x)
@@ -417,6 +419,8 @@ export function scanLoads(text) {
             if (!is(k + 2, "str") || !p(k + 3, ")")) refuse("non-literal", show(i));
             add(k + 2, i);
         } else if (id(i - 3, "const") && is(i - 2, "id") && p(i - 1, "=") && p(k + 1, ";")) {
+            // An exported NAME is called in other files, where this scan never sees the call.
+            if (id(i - 4, "export")) hidden(i, "a createRequire variable is exported, so its calls in other files are not scanned");
             requireNames.add(T[i - 2].v);
             accounted.add(i - 2);
         } else hidden(i, "the result of createRequire is neither called with a string literal nor bound by const NAME = createRequire(...);");

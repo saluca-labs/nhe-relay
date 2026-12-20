@@ -154,6 +154,8 @@ const MUTANTS = [
   { name: "installer I97: constructor accepted in any form", file: "tools/module-loads.mjs", from: 'if (property || !p(i + 1, "(")) hidden(i, "constructor used', to: 'if (false) hidden(i, "constructor used' },
   { name: "installer I98: x.constructor(...) accepted as if a method definition", file: "tools/module-loads.mjs", from: 'if (property || !p(i + 1, "(")) hidden(i, "constructor used', to: 'if (!p(i + 1, "(")) hidden(i, "constructor used' },
   { name: "installer I99: a string literal that spells constructor accepted", file: "tools/module-loads.mjs", from: "|| value === CONSTRUCTOR) hidden(", to: ") hidden(" },
+  // I100: C2 audit of PR #22 at 59b158346d33, a createRequire variable exported and called in another file.
+  { name: "installer I100: an exported createRequire variable accepted", file: "tools/module-loads.mjs", from: 'if (id(i - 4, "export")) hidden(', to: "if (false) hidden(" },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
