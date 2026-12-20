@@ -30,7 +30,7 @@ describe("T1.16a: the approval contract pin", () => {
 
 // The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
 // vendored files byte for byte. A commit only on an unmerged branch (PR 12's b1c396f) fails here.
-// Needs the git history; a copy without it (no .git, or a shallow clone) skips with the reason.
+// Needs the git history; a copy without it (no .git, or a shallow clone) fails with the reason.
 const ROOT = new URL("..", import.meta.url);
 const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"] });
 let noHistory = false;
