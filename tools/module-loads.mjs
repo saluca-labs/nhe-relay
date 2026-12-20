@@ -32,9 +32,10 @@
 //                     reached without its name.
 // A specifier must be a plain string literal: no escape, no template, no expression. A string
 // literal that spells a loader name ("require", "createRequire", ...) or "constructor" is
-// refused, because its use is a computed access such as module["require"]. node:module may only
-// be imported as { createRequire }: one or more named items, each createRequire under its own
-// name, with no alias, no default and no namespace.
+// refused, because its use is a computed access such as module["require"]. node:module, and
+// "module" (the same builtin without the prefix), may only be imported as { createRequire }:
+// one or more named items, each createRequire under its own name, with no alias, no default
+// and no namespace.
 //
 // Cannot tell is never a pass: a file the tokenizer cannot fully read (an unterminated string,
 // template, comment or regular expression, an identifier written with an escape, a character
@@ -299,6 +300,10 @@ export const CONSTRUCTOR = "constructor";
 export const META_PROPERTIES = ["url", "dirname", "filename"];
 /** The module that hands out require functions. It may only be imported as { createRequire }. */
 export const LOADER_MODULE = "node:module";
+/** Every specifier that names that module: "module" is the same builtin without the prefix.
+ *  Review of PR #22 at 05a5811e8bc5: the bare form skipped the rule, so an alias of
+ *  createRequire imported from "module" and its calls were never scanned. */
+export const LOADER_MODULES = [LOADER_MODULE, "module"];
 
 /**
  * Every module specifier a module loads, in source order. Throws ScanRefusal when the file
@@ -378,7 +383,7 @@ export function scanLoads(text) {
         } else fail();
         if (!id(k, "from")) fail();
         const at = add(k + 1, i);
-        if (specs[at] !== LOADER_MODULE) return;
+        if (!LOADER_MODULES.includes(specs[at])) return;
         // createRequire may be imported by its own name from node:module, and nothing else may.
         const justCreateRequire = onlyNamed && items.length > 0 && items.every((it) => id(it.at, "createRequire") && !it.aliased);
         if (!justCreateRequire) hidden(i, `${LOADER_MODULE} may only be imported as { createRequire }`);
@@ -462,7 +467,7 @@ export function scanLoads(text) {
         if (T[i].t === "id" && T[i].v !== "require" && requireNames.has(T[i].v) && !accounted.has(i)) literalCall(i);
     }
     specs.forEach((s, at) => {
-        if (s === LOADER_MODULE && !loaderModuleOk.has(at)) refuse("hidden", `${LOADER_MODULE} may only be imported as { createRequire }`);
+        if (LOADER_MODULES.includes(s) && !loaderModuleOk.has(at)) refuse("hidden", `${LOADER_MODULE} may only be imported as { createRequire }`);
     });
     return specs;
 }

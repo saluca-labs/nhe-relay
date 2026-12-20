@@ -137,7 +137,7 @@ const MUTANTS = [
   { name: "installer I77: a string literal that spells a loader name accepted", file: "tools/module-loads.mjs", from: 'if (LOADER_NAMES.includes(value) || value === CONSTRUCTOR) hidden(i, "a string literal that spells a loader name (a computed access)");', to: "" },
   { name: "installer I78: eval, Function and getBuiltinModule accepted", file: "tools/module-loads.mjs", from: "} else if (REFUSED_NAMES.includes(t.v)) {", to: "} else if (false) {" },
   { name: "installer I79: node:module imported in any form accepted", file: "tools/module-loads.mjs", from: "if (!justCreateRequire) hidden(", to: "if (false) hidden(" },
-  { name: "installer I80: node:module loaded outside an import clause accepted", file: "tools/module-loads.mjs", from: "if (s === LOADER_MODULE && !loaderModuleOk.has(at)) refuse(", to: "if (false) refuse(" },
+  { name: "installer I80: node:module loaded outside an import clause accepted", file: "tools/module-loads.mjs", from: "if (LOADER_MODULES.includes(s) && !loaderModuleOk.has(at)) refuse(", to: "if (false) refuse(" },
   { name: "installer I83: an unclosed bracket accepted", file: "tools/module-loads.mjs", from: "if (stack.length) cannot(", to: "if (false) cannot(" },
   { name: "installer I84: a mismatched closing bracket accepted", file: "tools/module-loads.mjs", from: 'if (open.ch !== { ")": "(", "]": "[", "}": "{" }[v]) cannot(', to: "if (false) cannot(" },
   { name: "installer I85: a string escape that cannot be read accepted", file: "tools/module-loads.mjs", from: 'if (value === null) refuse("unclassified", ', to: 'if (false) refuse("unclassified", ' },
@@ -156,6 +156,11 @@ const MUTANTS = [
   { name: "installer I99: a string literal that spells constructor accepted", file: "tools/module-loads.mjs", from: "|| value === CONSTRUCTOR) hidden(", to: ") hidden(" },
   // I100: C2 audit of PR #22 at 59b158346d33, a createRequire variable exported and called in another file.
   { name: "installer I100: an exported createRequire variable accepted", file: "tools/module-loads.mjs", from: 'if (id(i - 4, "export")) hidden(', to: "if (false) hidden(" },
+  // I101-I104: review of PR #22 at 05a5811e8bc5, the `for await (` control head and "module" as the bare name of node:module.
+  { name: "installer I101: a for await head first in the file not read as a control head", file: "tools/module-loads.mjs", from: 'k >= 1 && T[k - 1].t === "id"', to: 'k > 1 && T[k - 1].t === "id"' },
+  { name: "installer I102: the parenthesis after for await read as a call", file: "tools/module-loads.mjs", from: "|| forAwait });", to: " });" },
+  { name: "installer I103: the bare module specifier not treated as node:module", file: "tools/module-loads.mjs", from: 'export const LOADER_MODULES = [LOADER_MODULE, "module"];', to: "export const LOADER_MODULES = [LOADER_MODULE];" },
+  { name: "installer I104: an import clause from the bare module specifier not checked", file: "tools/module-loads.mjs", from: "if (!LOADER_MODULES.includes(specs[at])) return;", to: "if (specs[at] !== LOADER_MODULE) return;" },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },

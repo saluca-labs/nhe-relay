@@ -10,7 +10,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, CONSTRUCTOR, META_PROPERTIES, LOADER_MODULE } from "../tools/module-loads.mjs";
+import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, CONSTRUCTOR, META_PROPERTIES, LOADER_MODULE, LOADER_MODULES } from "../tools/module-loads.mjs";
 
 const P = ["left", "pad"].join("-");
 const Q = JSON.stringify(P);
@@ -52,6 +52,11 @@ describe("module-loads: tokenize", () => {
         assert.deepEqual(regexes("if (a) /b/.test(c); while (d) /e/.exec(f); for (;;) /g/.test(h); g(a) / b / c;"), ["/b/", "/e/", "/g/"]);
         assert.deepEqual(regexes("o.if(a) / b / c; o?.return / 2 / 3; x = /[/\\]]\\//; y = `${/in tpl/}`; a /= 2;"), ["/[/\\]]\\//", "/in tpl/"]);
         assert.deepEqual(regexes("/first/.test(x)"), ["/first/"]);
+        // Review of PR #22 at 05a5811e8bc5: the parenthesis after `for await` is a control head too,
+        // first in the file (the k >= 1 bound) and later in it; `o.await (x)` is a call.
+        assert.deepEqual(regexes("for await (const x of y) /g/.test(x);"), ["/g/"]);
+        assert.deepEqual(regexes("async function f() { for await (const x of y) /h/.test(x); }"), ["/h/"]);
+        assert.deepEqual(regexes("a; await (x) / 2 / 3; o.for.await (x) / 2 / 3;"), []);
         assert.deepEqual(kinds("a /= b"), ["id:a", "punct:/=", "id:b"]);
     });
 
@@ -151,6 +156,7 @@ describe("module-loads: scanLoads", () => {
         assert.deepEqual(LOADER_NAMES, ["require", "createRequire", "eval", "Function", "getBuiltinModule"]);
         assert.deepEqual(META_PROPERTIES, ["url", "dirname", "filename"]);
         assert.equal(LOADER_MODULE, "node:module");
+        assert.deepEqual(LOADER_MODULES, ["node:module", "module"]);
         for (const name of REFUSED_NAMES) {
             assert.equal(kindOf(`const a = ${name};`), "hidden", name);
             assert.equal(kindOf(`const a = globalThis.${name};`), "hidden", name);
@@ -172,8 +178,18 @@ describe("module-loads: scanLoads", () => {
             'import {} from "node:module";',
             'import m, { createRequire } from "node:module";',
             'import m from "node:module";',
+            // Review of PR #22 at 05a5811e8bc5: "module" is the same builtin without the prefix.
+            'import { createRequire as c } from "module";\nc(import.meta.url)("node:https");',
+            'import * as m from "module";',
+            'import m from "module";',
+            'import { builtinModules } from "module";',
+            'const m = await import("module");',
+            'import "module";',
+            'export * from "module";',
+            'const m = require("module");',
         ];
         for (const text of refused) assert.equal(kindOf(text), "hidden", text);
+        assert.deepEqual(scanLoads('import { createRequire } from "module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");'), ["module", "./b.js"]);
     });
 
     it("a createRequire variable never leaves its file: no export, so every call to it is scanned here", () => {
