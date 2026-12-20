@@ -2,7 +2,8 @@
 // Copyright 2026 Saluca Labs
 
 // What a JavaScript module loads, decided from its tokens and never from a pattern over its
-// text. tools/build-installer.mjs uses it to refuse a module that would need the network.
+// text. It is for the installer build (tools/build-installer.mjs, part 3 of T1.00a), which will
+// use it to refuse a module that would need the network. Nothing calls it yet.
 //
 // Review of PR #18 at aee4736f98db: the earlier scan was a set of regular expressions over the
 // source text, and it accepted an import with a space before its parenthesis, an import with no

@@ -4,7 +4,9 @@
 // T1.00a: the token scan behind the installer build's "nothing from the network" rule
 // (tools/module-loads.mjs), checked on its own: what the tokenizer makes of comments, strings,
 // template literals and regular expressions, what the classifier returns, and the kind of each
-// refusal. The same rules run through the build are in test/installer-imports.test.js.
+// refusal. Nothing calls the scan yet: the build that uses it arrives in part 3 of T1.00a, and
+// this file is the only test of it until then. Every installer mutant in
+// tools/guard-mutations.mjs that edits tools/module-loads.mjs is killed by a test here.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -135,6 +137,13 @@ describe("module-loads: scanLoads", () => {
         assert.equal(kindOf('// all other methods require a valid bearer token\nconst x = require("./b.js");\n'), "accepted");
         assert.equal(kindOf('import { createRequire } from "node:module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");\n'), "accepted");
         assert.equal(kindOf("export const u = import.meta.url;"), "accepted");
+    });
+
+    it("a property named import is not a load, after ., ?. or #", () => {
+        assert.deepEqual(scanLoads("o.import(x);"), []);
+        assert.deepEqual(scanLoads("o?.import(x);"), []);
+        assert.deepEqual(scanLoads("class C { #import = 1; m() { return this.#import; } }"), []);
+        assert.equal(kindOf("import(x);"), "non-literal", "the same word with nothing before it is a load");
     });
 
     it("the names with a rule are the documented ones", () => {

@@ -113,8 +113,8 @@ const MUTANTS = [
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
   // I23-I25, I43, I44 and I61-I63 guarded the text scan that the review of PR #18 at aee4736f98db
   // found signing a bare package import. They now remove the same guards from the token scan
-  // (tools/module-loads.mjs). I64-I89: one mutant per rule of that scan, each with its own test
-  // in test/installer-imports.test.js.
+  // (tools/module-loads.mjs). I64-I92: one mutant per rule of that scan, each killed by a test
+  // in test/module-loads.test.js. Nothing calls the scan yet; its build arrives in part 3.
   { name: "installer I23: require() not scanned", file: "tools/module-loads.mjs", from: '} else if (t.v === "require") {', to: '} else if (t.v === "require" && false) {' },
   { name: "installer I24: createRequire inline not scanned", file: "tools/module-loads.mjs", from: 'add(k + 2, i);\n        } else if (id(i - 3, "const")', to: '} else if (id(i - 3, "const")' },
   { name: "installer I25: createRequire variable not scanned", file: "tools/module-loads.mjs", from: "requireNames.add(T[i - 2].v);", to: "" },
@@ -143,6 +143,9 @@ const MUTANTS = [
   { name: "installer I85: a string escape that cannot be read accepted", file: "tools/module-loads.mjs", from: 'if (value === null) refuse("unclassified", ', to: 'if (false) refuse("unclassified", ' },
   { name: "installer I87: a character that is not JavaScript skipped, not refused", file: "tools/module-loads.mjs", from: "if (v === undefined) cannot(i, ", to: "if (v === undefined && ++i) continue;\n            if (false) cannot(i, " },
   { name: "installer I89: a dynamic import's specifier not recorded", file: "tools/module-loads.mjs", from: 'add(i + 2, i);\n            } else if (p(i + 1, ".")) {', to: '} else if (p(i + 1, ".")) {' },
+  { name: "installer I90: import after . read as a load", file: "tools/module-loads.mjs", from: 'const property = p(i - 1, ".") || p(i - 1, "?.")', to: 'const property = p(i - 1, "?.")' },
+  { name: "installer I91: import after ?. read as a load", file: "tools/module-loads.mjs", from: '|| p(i - 1, "?.") || p(i - 1, "#");', to: '|| p(i - 1, "#");' },
+  { name: "installer I92: import after # read as a load", file: "tools/module-loads.mjs", from: '|| p(i - 1, "?.") || p(i - 1, "#");', to: '|| p(i - 1, "?.");' },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
