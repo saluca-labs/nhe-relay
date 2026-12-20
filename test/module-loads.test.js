@@ -10,7 +10,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, META_PROPERTIES, LOADER_MODULE } from "../tools/module-loads.mjs";
+import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, CONSTRUCTOR, META_PROPERTIES, LOADER_MODULE } from "../tools/module-loads.mjs";
 
 const P = ["left", "pad"].join("-");
 const Q = JSON.stringify(P);
@@ -157,5 +157,44 @@ describe("module-loads: scanLoads", () => {
         }
         for (const name of LOADER_NAMES) assert.equal(kindOf(`const a = x[${JSON.stringify(name)}];`), "hidden", name);
         for (const prop of META_PROPERTIES) assert.equal(kindOf(`const a = import.meta.${prop};`), "accepted", prop);
+    });
+    it("node:module may only be imported as { createRequire }: no alias, no other name, no empty list, no default", () => {
+        assert.deepEqual(scanLoads('import { createRequire } from "node:module";'), ["node:module"]);
+        assert.deepEqual(scanLoads('import { createRequire, } from "node:module";'), ["node:module"]);
+        const refused = [
+            // Review of PR #22 at 0dc6cfb8e966: with the alias accepted, the call to c is never scanned.
+            'import { createRequire as c } from "node:module";\nc(import.meta.url)("node:https");',
+            'import { createRequire as createRequire } from "node:module";',
+            'import { "createRequire" as c } from "node:module";',
+            'import { createRequire, createRequire as c } from "node:module";',
+            'import { builtinModules } from "node:module";',
+            'import { createRequire, builtinModules } from "node:module";',
+            'import {} from "node:module";',
+            'import m, { createRequire } from "node:module";',
+            'import m from "node:module";',
+        ];
+        for (const text of refused) assert.equal(kindOf(text), "hidden", text);
+    });
+
+    it("constructor is accepted only as a method definition, never as a reach to the Function constructor", () => {
+        assert.equal(CONSTRUCTOR, "constructor");
+        const accepted = [
+            "class A { constructor(a) { this.a = a; } }",
+            "class B extends A { static n = 1; constructor() { super(1); } m() {} }",
+            "class C { x = 1; constructor() {} }",
+            "const o = { constructor() { return 1; } };",
+        ];
+        for (const text of accepted) assert.equal(kindOf(text), "accepted", text);
+        const refused = [
+            // Review of PR #22 at 0dc6cfb8e966: the Function constructor reached without its name.
+            "(() => {}).constructor(\"import('x')\")();",
+            "const F = (async function () {}).constructor;",
+            "const F = f?.constructor;",
+            "const { constructor: F } = f;",
+            "const { constructor } = f;",
+            'const F = f["constructor"];',
+            "const F = f[`constructor`];",
+        ];
+        for (const text of refused) assert.equal(kindOf(text), "hidden", text);
     });
 });

@@ -134,7 +134,7 @@ const MUTANTS = [
   { name: "installer I74: a slash after a property name read as a regular expression", file: "tools/module-loads.mjs", from: 'if (isProperty(T.length - 2)) return "div";', to: "" },
   { name: "installer I75: a slash after a control statement read as a division", file: "tools/module-loads.mjs", from: 'if (prev.v === ")") return prev.ctl ? "regex" : "div";', to: 'if (prev.v === ")") return "div";' },
   { name: "installer I76: code inside a template substitution not read", file: "tools/module-loads.mjs", from: '} else if (c === "$" && text[j + 1] === "{") {', to: "} else if (false) {" },
-  { name: "installer I77: a string literal that spells a loader name accepted", file: "tools/module-loads.mjs", from: 'if (LOADER_NAMES.includes(value)) hidden(i, "a string literal that spells a loader name (a computed access)");', to: "" },
+  { name: "installer I77: a string literal that spells a loader name accepted", file: "tools/module-loads.mjs", from: 'if (LOADER_NAMES.includes(value) || value === CONSTRUCTOR) hidden(i, "a string literal that spells a loader name (a computed access)");', to: "" },
   { name: "installer I78: eval, Function and getBuiltinModule accepted", file: "tools/module-loads.mjs", from: "} else if (REFUSED_NAMES.includes(t.v)) {", to: "} else if (false) {" },
   { name: "installer I79: node:module imported in any form accepted", file: "tools/module-loads.mjs", from: "if (!justCreateRequire) hidden(", to: "if (false) hidden(" },
   { name: "installer I80: node:module loaded outside an import clause accepted", file: "tools/module-loads.mjs", from: "if (s === LOADER_MODULE && !loaderModuleOk.has(at)) refuse(", to: "if (false) refuse(" },
@@ -146,6 +146,14 @@ const MUTANTS = [
   { name: "installer I90: import after . read as a load", file: "tools/module-loads.mjs", from: 'const property = p(i - 1, ".") || p(i - 1, "?.")', to: 'const property = p(i - 1, "?.")' },
   { name: "installer I91: import after ?. read as a load", file: "tools/module-loads.mjs", from: '|| p(i - 1, "?.") || p(i - 1, "#");', to: '|| p(i - 1, "#");' },
   { name: "installer I92: import after # read as a load", file: "tools/module-loads.mjs", from: '|| p(i - 1, "?.") || p(i - 1, "#");', to: '|| p(i - 1, "?.");' },
+  // I93-I99: review of PR #22 at 0dc6cfb8e966, the node:module import rule and the Function constructor reached by .constructor.
+  { name: "installer I93: createRequire imported under an alias accepted", file: "tools/module-loads.mjs", from: 'id(it.at, "createRequire") && !it.aliased);', to: 'id(it.at, "createRequire"));' },
+  { name: "installer I94: any name imported from node:module accepted", file: "tools/module-loads.mjs", from: 'items.every((it) => id(it.at, "createRequire") && !it.aliased)', to: "items.every((it) => !it.aliased)" },
+  { name: "installer I95: an empty import list from node:module accepted", file: "tools/module-loads.mjs", from: "onlyNamed && items.length > 0 && items.every(", to: "onlyNamed && items.every(" },
+  { name: "installer I96: a default import beside { createRequire } accepted", file: "tools/module-loads.mjs", from: "const justCreateRequire = onlyNamed && ", to: "const justCreateRequire = " },
+  { name: "installer I97: constructor accepted in any form", file: "tools/module-loads.mjs", from: 'if (property || !p(i + 1, "(")) hidden(i, "constructor used', to: 'if (false) hidden(i, "constructor used' },
+  { name: "installer I98: x.constructor(...) accepted as if a method definition", file: "tools/module-loads.mjs", from: 'if (property || !p(i + 1, "(")) hidden(i, "constructor used', to: 'if (!p(i + 1, "(")) hidden(i, "constructor used' },
+  { name: "installer I99: a string literal that spells constructor accepted", file: "tools/module-loads.mjs", from: "|| value === CONSTRUCTOR) hidden(", to: ") hidden(" },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },

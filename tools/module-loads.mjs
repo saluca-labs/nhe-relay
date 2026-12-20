@@ -23,11 +23,16 @@
 //                     called at once with one string literal or bound by
 //                     `const NAME = createRequire(...);`. Every later NAME must then be
 //                     NAME("x").
-//   eval, Function, getBuiltinModule      refused wherever they appear.
+//   eval, Function, getBuiltinModule      refused wherever the name appears.
+//   constructor       accepted only as a method definition: the word not after ., ?. or #,
+//                     followed by "(". Any other use (x.constructor, { constructor: F } = x)
+//                     is refused, because (() => {}).constructor is the Function constructor
+//                     reached without its name.
 // A specifier must be a plain string literal: no escape, no template, no expression. A string
-// literal that spells a loader name ("require", "createRequire", ...) is refused, because its
-// use is a computed access such as module["require"]. node:module may only be imported as
-// { createRequire }.
+// literal that spells a loader name ("require", "createRequire", ...) or "constructor" is
+// refused, because its use is a computed access such as module["require"]. node:module may only
+// be imported as { createRequire }: one or more named items, each createRequire under its own
+// name, with no alias, no default and no namespace.
 //
 // Cannot tell is never a pass: a file the tokenizer cannot fully read (an unterminated string,
 // template, comment or regular expression, an identifier written with an escape, a character
@@ -36,8 +41,8 @@
 //
 // Limits, stated so nobody reads more into it: this is not a JavaScript parser and not a
 // sandbox. It does not prove the file is valid JavaScript. A loader reached without naming it
-// (a property name computed at run time, such as process["getBuiltin" + "Module"]) is not
-// detected. It is a check of the repository's own reviewed source.
+// (a property name computed at run time, such as process["getBuiltin" + "Module"] or
+// Reflect.get(f, "constr" + "uctor")) is not detected. It is a check of the repository's own reviewed source.
 
 /** A refusal of the scan. kind: "non-literal" (a load whose specifier is not a plain string
  *  literal), "hidden" (a loader used in a form outside the allowlist) or "unclassified" (the
@@ -285,6 +290,9 @@ export function cook(body) {
 export const REFUSED_NAMES = ["eval", "Function", "getBuiltinModule"];
 /** A string literal with one of these values is a computed access to a loader. */
 export const LOADER_NAMES = ["require", "createRequire", ...REFUSED_NAMES];
+/** The name through which any function reaches the Function constructor. A string literal with
+ *  this value is refused too, and the name itself only as a method definition. */
+export const CONSTRUCTOR = "constructor";
 /** The only properties of import.meta a shipped module may read. */
 export const META_PROPERTIES = ["url", "dirname", "filename"];
 /** The module that hands out require functions. It may only be imported as { createRequire }. */
@@ -419,7 +427,7 @@ export function scanLoads(text) {
         if (t.t === "str" || (t.t === "tpl" && !t.open && t.v.startsWith("`"))) {
             const value = cook(t.v.slice(1, -1));
             if (value === null) refuse("unclassified", `a string escape the build cannot read: ${show(i, 1)}`);
-            if (LOADER_NAMES.includes(value)) hidden(i, "a string literal that spells a loader name (a computed access)");
+            if (LOADER_NAMES.includes(value) || value === CONSTRUCTOR) hidden(i, "a string literal that spells a loader name (a computed access)");
             continue;
         }
         if (t.t !== "id") continue;
@@ -440,6 +448,8 @@ export function scanLoads(text) {
             literalCall(i);
         } else if (t.v === "createRequire") {
             if (!accounted.has(i)) createRequireUse(i);
+        } else if (t.v === CONSTRUCTOR) {
+            if (property || !p(i + 1, "(")) hidden(i, "constructor used other than as a method definition (it reaches the Function constructor)");
         } else if (REFUSED_NAMES.includes(t.v)) {
             hidden(i, `${t.v} can load code the build cannot see`);
         }
