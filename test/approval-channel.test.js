@@ -6,7 +6,6 @@
 // signature byte for byte. The relay's own side arrives with the code that speaks it.
 
 import { describe, it, expect } from "./expect.js";
-import { channelSign } from "./support/approval-channel-fixture.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { validate } from "./support/jschema.js";
@@ -18,6 +17,10 @@ const SCHEMA = JSON.parse(readFileSync(new URL("v1/schema.json", DIR)));
 const GOLDEN = JSON.parse(readFileSync(new URL("v1/golden.json", DIR)));
 const PIN = JSON.parse(readFileSync(new URL("PIN.json", DIR)));
 const read = rel => readFileSync(new URL(rel, DIR));
+// test/approval-channel-mutants.test.js points this at a copy of the fixture with one planted fault
+// and needs this file to go red; unset, it is the fixture itself.
+const FIXTURE = process.env.APPROVAL_FIXTURE_UNDER_TEST || "./support/approval-channel-fixture.js";
+const { channelSign, approvalChannel } = await import(FIXTURE);
 
 describe("T1.16: contract - approval channel side (reference implementation)", () => {
   it("the proposal response validates against the contract schema", () => {
@@ -96,5 +99,94 @@ describe("T1.16 signed approval ts is a safe integer (acceptance 5)", () => {
     expect(withTs(Number.MAX_SAFE_INTEGER)).toEqual([]);
     expect(withTs(Number.MIN_SAFE_INTEGER)).toEqual([]);
     expect(withTs(0)).toEqual([]);
+  });
+});
+
+describe("T1.16 the approval channel fixture serves the contract (handle and decide)", () => {
+  const KEY = GOLDEN.setup.signing_key;
+  const CRED = "test-only-relay-credential";
+  const nonce = n => n.toString(16).padStart(32, "0");
+  const body = (n, over = {}) => ({ contract: CONTRACT, agent: "acme", acting_as: "agent-007",
+    tool: { name: "soul.memory_write", arguments: { content: "hello" } }, entity_id: "agent-emp-001",
+    proposal_nonce: nonce(n), ...over });
+  const channel = mode => approvalChannel({ url: "https://approval.test/cp/enterprise/approval", signingKey: KEY, credential: CRED, mode });
+  const post = (ch, b, cred = CRED) =>
+    ch.handle({ method: "POST", headers: cred === null ? {} : { authorization: `Bearer ${cred}` }, body: JSON.stringify(b) });
+  const isError = async (res, status, error) => {
+    expect(res.status).toBe(status);
+    const j = await res.json();
+    expect(j.error).toBe(error);
+    expect(validate(SCHEMA, { $ref: "#/$defs/error" }, j)).toEqual([]);
+  };
+
+  it("a valid proposal with the right credential gets a pending approval id that matches the schema", async () => {
+    const ch = channel();
+    const res = await post(ch, body(1));
+    expect(res.status).toBe(200);
+    const j = await res.json();
+    expect(validate(SCHEMA, { $ref: "#/$defs/proposal_response" }, j)).toEqual([]);
+    expect(ch.proposals.length).toBe(1);
+    expect(ch.proposals[0].approval_id).toBe(j.approval_id);
+  });
+
+  it("a wrong or missing bearer credential is refused with 403 and records no proposal", async () => {
+    const ch = channel();
+    await isError(await post(ch, body(1), "not-the-credential"), 403, "invalid_credential");
+    await isError(await post(ch, body(2), null), 403, "invalid_credential");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("a proposal that breaks the schema is refused with 400 and records no proposal", async () => {
+    const ch = channel();
+    await isError(await post(ch, body(1, { extra: 1 })), 400, "invalid_tool");
+    await isError(await post(ch, { ...body(2), proposal_nonce: "short" }), 400, "invalid_tool");
+    const noTool = body(3); delete noTool.tool;
+    await isError(await post(ch, noTool), 400, "invalid_tool");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("the same nonce returns the same approval id, a new nonce always gets a new one", async () => {
+    const ch = channel();
+    const a = (await (await post(ch, body(1))).json()).approval_id;
+    const again = (await (await post(ch, body(1))).json()).approval_id;
+    const b = (await (await post(ch, body(2))).json()).approval_id;
+    expect(again).toBe(a);
+    expect(b === a).toBe(false);
+    expect(ch.proposals.length).toBe(2);
+    expect(ch.requests.length).toBe(3);
+  });
+
+  it("decide signs over the tool, entity and employee of the proposal it received", async () => {
+    const ch = channel();
+    const sent = body(1, { acting_as: "agent-042", tool: { name: "repo.push", arguments: { branch: "b", force: false } } });
+    const id = (await (await post(ch, sent)).json()).approval_id;
+    const ts = GOLDEN.setup.ts;
+    for (const decision of ["approve", "deny"]) {
+      const s = ch.decide(id, decision, ts);
+      expect(validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, s)).toEqual([]);
+      expect(s).toEqual(channelSign(KEY, { approval_id: id, decision, tool: sent.tool, entity_id: sent.entity_id, acting_as: sent.acting_as, ts }));
+      expect(s.tool).toEqual(sent.tool);
+      expect(s.acting_as).toBe("agent-042");
+      expect(s.entity_id).toBe("agent-emp-001");
+    }
+    let threw = false;
+    try { ch.decide("apr_ffffffffffffffff", "approve", ts); } catch { threw = true; }
+    expect(threw).toBe(true);
+  });
+
+  it("an unreachable channel fails the transport, a disabled one answers 503 approval_disabled", async () => {
+    let threw = false;
+    try { await post(channel("unreachable"), body(1)); } catch { threw = true; }
+    expect(threw).toBe(true);
+    const ch = channel("non200");
+    await isError(await post(ch, body(1)), 503, "approval_disabled");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("an error body with a field outside the contract fails the error schema", () => {
+    const e = { contract: CONTRACT, error: "invalid_credential" };
+    expect(validate(SCHEMA, { $ref: "#/$defs/error" }, e)).toEqual([]);
+    expect(validate(SCHEMA, { $ref: "#/$defs/error" }, { ...e, detail: "why" })).toEqual([]);
+    expect(validate(SCHEMA, { $ref: "#/$defs/error" }, { ...e, approval_id: APR_ID }).length > 0).toBe(true);
   });
 });
