@@ -8,7 +8,7 @@
 //   1. a proposal gets a 200 schema-valid pending response with an apr_ id;
 //   2. the same proposal_nonce again returns the SAME approval id (a network retry is idempotent);
 //   3. a new proposal_nonce for the identical call returns a NEW approval id (ADP-6);
-//   4. a wrong bearer credential is refused (not 200);
+//   4. a wrong bearer credential is refused with 401 or 403;
 //   5. with --signed <file>: a signed approval the channel issued is schema-valid and its
 //      signature is HMAC-SHA-256 over exactly the golden signing input (signed_message format).
 // Every check that cannot be done is a failure, never a pass.
