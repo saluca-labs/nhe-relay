@@ -4,7 +4,7 @@
 // Confirms the tests can fail: removes one guard at a time, runs the tests under `node --test`
 // and expects at least one of them to fail. Restores every file afterwards, even on error.
 //
-// Usage: node tools/guard-mutations.mjs [--from <n> --count <k>]
+// Usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]
 //   exit 0  every mutant was killed
 //   exit 1  a mutant survived, a guard was not found, a run could not start, the tests do not
 //           pass before any guard is removed, or the overall time limit was reached
@@ -119,6 +119,7 @@ const MUTANTS = [
   { name: "runner G4: the process tree left running at the time limit", file: "tools/guard-mutations.mjs", from: "timedOut = true;\n      stop();", to: "timedOut = true;" },
   { name: "runner G5: a run cut short by the overall limit reported as a kill", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n      io.log(`killed (timeout)", to: "io.log(`killed (timeout)" },
   { name: "runner G6: a suite run with no time left reported as a kill", file: "tools/guard-mutations.mjs", from: "result = " + '"no-time";', to: 'result = "timeout";' },
+  { name: "runner G7: a stop signal neither kills the test run nor restores the file", file: "tools/guard-mutations.mjs", from: "if (io.state.live.pid !== null) " + "kill(io.state.live.pid);\n  if (io.state.held !== null) " + "write(io.state.held.file, io.state.held.text);", to: "" },
 ];
 
 // The runner below is split into small exported functions with its file and process access
@@ -291,6 +292,14 @@ export function killTree(pid) {
   }
 }
 
+/** On a stop signal (SIGINT or SIGTERM): kill the live test run's process tree and put the
+ *  mutated file back, so a cancelled run never leaves a guard removed. Exported so the script
+ *  body registers it on both signals and the tests can drive it with fakes. */
+export function stopHandler(io, { kill = killTree, write = writeFileSync } = {}) {
+  if (io.state.live.pid !== null) kill(io.state.live.pid);
+  if (io.state.held !== null) write(io.state.held.file, io.state.held.text);
+}
+
 /** How long to wait for a killed tree to close its pipes before reporting without it. */
 const CLOSE_GRACE_MS = 10 * 1000;
 
@@ -406,14 +415,21 @@ export function nodeIo(env = process.env, state = { held: null, live: { pid: nul
   };
 }
 
-/** The mutants a command line asks for: all of them, or `--from <n> --count <k>` (n counted
- *  from 1) for one slice, which the last line of the run then says. Throws on anything else. */
+/** The mutants a command line asks for: all of them, a group name (only mutants whose name
+ *  starts with it, e.g. `walkthrough`), or `--from <n> --count <k>` (n counted from 1) for one
+ *  slice, which the last line of the run then says. Throws on anything else. */
 export function selectMutants(argv, mutants) {
   if (argv.length === 0) return { list: mutants, note: "" };
+  if (argv.length === 1 && !argv[0].startsWith("--")) {
+    const prefix = argv[0];
+    const list = mutants.filter((m) => m.name.startsWith(prefix));
+    if (list.length === 0) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
+    return { list, note: `group "${prefix}": ${list.length} of ${mutants.length} mutants, not the whole list` };
+  }
   const number = (s) => (/^[1-9][0-9]*$/.test(s ?? "") ? Number(s) : null);
   const from = argv[0] === "--from" ? number(argv[1]) : null;
   const count = argv[2] === "--count" ? number(argv[3]) : null;
-  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [--from <n> --count <k>]");
+  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
   const list = mutants.slice(from - 1, from - 1 + count);
   return { list, note: `slice ${from} to ${from - 1 + list.length} of ${mutants.length}, not the whole list` };
 }
@@ -440,8 +456,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     // file back before leaving, so a cancelled run never leaves a guard removed.
     for (const signal of ["SIGINT", "SIGTERM"]) {
       process.on(signal, () => {
-        if (io.state.live.pid !== null) killTree(io.state.live.pid);
-        if (io.state.held !== null) writeFileSync(io.state.held.file, io.state.held.text);
+        stopHandler(io);
         process.exit(1);
       });
     }
