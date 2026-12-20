@@ -30,12 +30,18 @@ describe("T1.16a: the approval contract pin", () => {
 
 // The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
 // vendored files byte for byte. A commit only on an unmerged branch (PR 12's b1c396f) fails here.
-// Needs the git history; a copy without it (no .git, or a shallow clone) fails with the reason.
+// Needs the git history. A shallow clone (the shared merge gate checks out with depth 1) first
+// fetches the full history from origin; a copy where that cannot be done (no .git, no network,
+// or the fetch leaves it shallow) fails with the reason.
 const ROOT = new URL("..", import.meta.url);
-const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"] });
+const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"], timeout: 180_000 });
+const isShallow = () => git("rev-parse", "--is-shallow-repository").toString().trim() !== "false";
 let noHistory = false;
 try {
-  if (git("rev-parse", "--is-shallow-repository").toString().trim() !== "false") noHistory = "shallow clone: no history to check the pin against";
+  if (isShallow()) {
+    try { git("fetch", "--quiet", "--no-tags", "--unshallow", "origin"); } catch { /* judged below */ }
+    if (isShallow()) noHistory = "shallow clone and the full history could not be fetched from origin: no history to check the pin against";
+  }
 } catch {
   noHistory = "not a git checkout: no history to check the pin against";
 }
@@ -43,9 +49,10 @@ try {
 describe("T1.16a: the approval contract pin stays reachable from main", () => {
   nodeIt("PIN.source_commit is an ancestor of HEAD and holds the vendored files byte for byte", () => {
     // The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
-    // vendored files byte for byte. A copy without git history (no .git, or a shallow clone) FAILS
-    // here, not skips: the pin is not enforced if it cannot be checked, and "cannot tell is never a pass".
-    // The CI checkout uses fetch-depth: 0 so the history is present.
+    // vendored files byte for byte. A copy without git history (no .git, or a shallow clone whose
+    // history cannot be fetched) FAILS here, not skips: the pin is not enforced if it cannot be
+    // checked, and "cannot tell is never a pass". Worker CI checks out with fetch-depth: 0; the
+    // shared merge gate checks out with depth 1, so the block above fetches the rest first.
     if (noHistory) throw new Error(noHistory);
     let ancestor = true;
     try { git("merge-base", "--is-ancestor", PIN.source_commit, "HEAD"); } catch { ancestor = false; }
