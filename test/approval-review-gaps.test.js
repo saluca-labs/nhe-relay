@@ -9,6 +9,8 @@ import { describe, it, expect } from "./expect.js";
 import { createServer as httpServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { it as nodeIt } from "node:test";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
 import { checkApprovalChannel } from "../tools/approval-conformance.mjs";
@@ -95,9 +97,33 @@ describe("T1.16 review gap 3: a live approval channel can be held to the contrac
       expect(meta.source_path).toBe("contracts/tiresias-enterprise-approval/" + rel);
       expect(createHash("sha256").update(readFileSync(new URL(rel, DIR))).digest("hex")).toBe(meta.sha256);
     }
-    expect(PIN.server_side.repo).toBe("salucallc/tiresias-app-proxy");
+    expect(PIN.server_side.repo).toBe("salucallc/tiresias-zt");
     expect(PIN.server_side.checked_commit).toMatch(/^[0-9a-f]{40}$/);
     expect(PIN.server_side.verified).toBe(false);
     expect(PIN.server_side.check).toContain("tools/approval-conformance.mjs");
+  });
+});
+
+// The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
+// vendored files byte for byte. A commit only on an unmerged branch (PR 12's b1c396f) fails here.
+// Needs the git history; a copy without it (no .git, or a shallow clone) skips with the reason.
+const ROOT = new URL("..", import.meta.url);
+const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"] });
+let noHistory = false;
+try {
+  if (git("rev-parse", "--is-shallow-repository").toString().trim() !== "false") noHistory = "shallow clone: no history to check the pin against";
+} catch {
+  noHistory = "not a git checkout: no history to check the pin against";
+}
+
+describe("T1.16a: the approval contract pin stays reachable from main", () => {
+  nodeIt("PIN.source_commit is an ancestor of HEAD and holds the vendored files byte for byte", { skip: noHistory }, () => {
+    let ancestor = true;
+    try { git("merge-base", "--is-ancestor", PIN.source_commit, "HEAD"); } catch { ancestor = false; }
+    expect(ancestor, `${PIN.source_commit} is not an ancestor of HEAD`).toBe(true);
+    for (const meta of Object.values(PIN.files)) {
+      const atPin = git("show", `${PIN.source_commit}:${meta.source_path}`);
+      expect(createHash("sha256").update(atPin).digest("hex"), meta.source_path).toBe(meta.sha256);
+    }
   });
 });

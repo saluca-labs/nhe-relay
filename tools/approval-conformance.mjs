@@ -3,7 +3,7 @@
 
 // Conformance check for an approval channel server (tiresias.enterprise.approval/v1, T1.16).
 // The relay's own tests run the contract against a fixture; this tool runs the SAME contract
-// against a live implementation (tiresias-app-proxy POST /cp/enterprise/approval), so the server
+// against a live implementation (tiresias-zt POST /cp/enterprise/approval (built by T1.32)), so the server
 // side is proven by the server, not by the fixture. It checks:
 //   1. a proposal gets a 200 schema-valid pending response with an apr_ id;
 //   2. the same proposal_nonce again returns the SAME approval id (a network retry is idempotent);

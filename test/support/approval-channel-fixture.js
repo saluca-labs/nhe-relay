@@ -2,7 +2,7 @@
 // Copyright 2026 Saluca Labs
 //
 // The approval channel's side of tiresias.enterprise.approval/v1, as a test fixture
-// (T1.16). It plays tiresias-app-proxy POST /cp/enterprise/approval: it checks every
+// (T1.16). It plays tiresias-zt POST /cp/enterprise/approval (built by T1.32): it checks every
 // proposal against the contract schema, is idempotent on proposal_nonce (the same nonce
 // returns the same approval id, a new nonce always gets a NEW approval id) and, when the
 // test plays the human, signs the decision over the tool and arguments of the proposal it
