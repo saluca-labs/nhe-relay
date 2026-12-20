@@ -1,12 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 
-// Confirms the tests can fail: removes one guard at a time, runs vitest, and expects at least
-// one failing test under `node --test`. Restores every file afterwards, even on error.
-// Usage: node tools/guard-mutations.mjs   (exit 1 if any mutant survives or cannot be applied)
+// Confirms the tests can fail: removes one guard at a time, runs the tests under `node --test`
+// and expects at least one of them to fail. Restores every file afterwards, even on error.
+//
+// Usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]
+//   exit 0  every mutant was killed
+//   exit 1  a mutant survived, a guard was not found, a run could not start, the tests do not
+//           pass before any guard is removed, or the overall time limit was reached
+//   exit 2  usage error
+//
+// Every run is bounded (Worker CI at aee4736f98db waited six hours on one planted fault that
+// left a test blocked for ever):
+//   - the tests are first run with no guard removed. They must pass, inside the per-mutant
+//     limit, or nothing below would mean anything and the step fails;
+//   - each mutant has a time limit. At the limit the whole process tree of its test run is
+//     killed, the mutant is reported as "killed (timeout)" and the runner moves on: a guard
+//     whose removal makes a test hang is a guard the tests notice;
+//   - the whole step has a time limit. Reaching it FAILS the step and names the mutant it was
+//     on;
+//   - cannot tell is never a pass: a test run that could not start is a failure, not a kill.
+//
+// To stay inside the limit, a mutant's test run stops at the first failing test, and the test
+// files that cover the mutated file are run first. Only when those do not fail is the whole
+// suite run, so a mutant is reported as survived only after `node --test` as a whole passed.
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const MUTANTS = [
   { name: "kill switch removed", file: "src/relay.js", from: 'if (env.RELAY_ENABLED !== "yes") return "kill_switch";', to: "" },
@@ -88,38 +111,364 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
+  // guard text is written in pieces so the first match in this file is the guard, not this list.
+  { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
+  { name: "runner G2: mutants run although the tests fail with no guard removed", file: "tools/guard-mutations.mjs", from: "if (why " + "!== null) {", to: "if (false) {" },
+  { name: "runner G3: the overall time limit not checked before a mutant", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n    const orig", to: "const orig" },
+  { name: "runner G4: the process tree left running at the time limit", file: "tools/guard-mutations.mjs", from: "timedOut = true;\n      stop();", to: "timedOut = true;" },
+  { name: "runner G5: a run cut short by the overall limit reported as a kill", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n      io.log(`killed (timeout)", to: "io.log(`killed (timeout)" },
+  { name: "runner G6: a suite run with no time left reported as a kill", file: "tools/guard-mutations.mjs", from: "result = " + '"no-time";', to: 'result = "timeout";' },
+  { name: "runner G7: a stop signal neither kills the test run nor restores the file", file: "tools/guard-mutations.mjs", from: "if (io.state.live.pid !== null) " + "kill(io.state.live.pid);\n  if (io.state.held !== null) " + "write(io.state.held.file, io.state.held.text);", to: "" },
+  { name: "runner G8: a stop signal is registered but does nothing", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "" },
+  { name: "runner G9: a stop signal does not end the run with exit code 1", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "stop(io);" },
+  { name: "runner G10: the script body never registers the stop signals", file: "tools/guard-mutations.mjs", from: "onStopSignals" + "(io);\n    process.exitCode", to: "process.exitCode" },
 ];
+
+// The runner below is split into small exported functions with its file and process access
+// passed in, so test/guard-mutations.test.js checks the runner itself under `node --test`
+// (the runner's mutation gate found that no test exercised this loop).
+
+/** Time limits, in milliseconds. perMutantMs bounds one mutant (its first test files and, when
+ *  those pass, the whole suite) and the run with no guard removed; overallMs bounds the step.
+ *  Worker CI must finish this step in under 45 minutes, so the step fails itself at 40. */
+export const LIMITS = Object.freeze({ perMutantMs: 5 * 60 * 1000, overallMs: 40 * 60 * 1000 });
 
 // Guard text is matched with any run of whitespace standing for any other, so a reformatted
 // line (a guard split over two lines) is still found.
-function pattern(from) {
+export function pattern(from) {
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(esc.replace(/\s+/g, "\\s+"));
 }
 
-let bad = 0;
-for (const m of MUTANTS) {
-  const orig = readFileSync(m.file, "utf8");
+/** The text with the mutant's guard replaced (first match, `to` taken literally), or null when
+ *  the guard text is not in it. */
+export function applyMutant(text, m) {
   const re = pattern(m.from);
-  if (!re.test(orig)) {
-    console.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
-    bad++;
-    continue;
+  if (!re.test(text)) return null;
+  return text.replace(re, () => m.to);
+}
+
+/** How many tests a mutated run failed: the TAP "# fail N" count, but only when the run also
+ *  exited non-zero. 0 means the mutant survived (or the run cannot tell, which counts the same). */
+export function failedCount(status, out) {
+  const failed = /^# fail (\d+)/m.exec(out);
+  if (status === 0 || failed === null) return 0;
+  return Number(failed[1]);
+}
+
+/** True when TAP output holds a failing test: a "not ok" line that is not marked TODO. A run
+ *  is stopped at the first one, because one failing test is all a kill needs. */
+export function sawFailure(out) {
+  return /^\s*not ok \d+(?!.*# TODO)/m.test(out);
+}
+
+/** What one test run says about a mutant: "cannot-tell" (the run could not start), "killed"
+ *  (a test failed), "timeout" (no result inside the limit) or "survived". */
+export function verdict(r) {
+  if (r.error) return "cannot-tell";
+  if (r.failedEarly) return "killed";
+  if (r.timedOut) return "timeout";
+  return failedCount(r.status, r.out) > 0 ? "killed" : "survived";
+}
+
+/** Why a run with no guard removed does not count as passing, or null when it does. */
+export function baselineProblem(r) {
+  if (r.error) return `the test run could not start (${r.error})`;
+  if (r.timedOut) return "the test run did not finish inside the per-mutant limit";
+  if (r.status !== 0) return `the test run exited ${r.status}`;
+  if (!/^# pass [1-9]/m.test(r.out) || !/^# fail 0$/m.test(r.out)) return "the test run did not report passing tests and zero failures";
+  return null;
+}
+
+const seconds = (ms) => Math.round(ms / 1000);
+
+/**
+ * Check the tests pass untouched, then apply each mutant in turn, run the tests, restore the
+ * file (even when the run throws). Bounded: see LIMITS and the top of this file.
+ * @param {{ name: string, file: string, from: string, to: string }[]} mutants
+ * @param {{ read: (f: string) => string, write: (f: string, t: string) => void, now: () => number,
+ *           testsFor: (f: string) => string[], log: (l: string) => void,
+ *           hold?: (f: string, t: string) => void, release?: () => void,
+ *           runTests: (o: { files: string[]|null, timeoutMs: number, stopOnFail: boolean }) =>
+ *             Promise<{ status: number|null, out: string, timedOut: boolean, failedEarly: boolean, error: string|null }> }} io
+ * @param {{ limits?: { perMutantMs: number, overallMs: number }, note?: string }} [opts]
+ * @returns {Promise<number>} mutants not killed (survived, guard text not found, run could not
+ *   start, or not reached before the overall limit); 0 only when every one was killed
+ */
+export async function runMutants(mutants, io, opts = {}) {
+  const limits = opts.limits ?? LIMITS;
+  const note = opts.note ? ` (${opts.note})` : "";
+  const started = io.now();
+  const deadline = started + limits.overallMs;
+
+  const base = await io.runTests({ files: null, timeoutMs: Math.min(limits.perMutantMs, limits.overallMs), stopOnFail: false });
+  const why = baselineProblem(base);
+  if (why !== null) {
+    io.log(`CANNOT TELL  baseline: with no guard removed, ${why}; no mutant was run`);
+    io.log(base.out.split("\n").slice(-12).join("\n"));
+    return Math.max(mutants.length, 1);
   }
-  try {
-    writeFileSync(m.file, orig.replace(re, () => m.to));
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap"], { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" } });
-    const out = (r.stdout ?? "") + (r.stderr ?? "");
-    const failed = /^# fail (\d+)/m.exec(out);
-    if (r.status !== 0 && failed && Number(failed[1]) > 0) console.log(`killed       ${m.name}: ${failed[1]} test(s) failed`);
-    else {
-      console.log(`SURVIVED     ${m.name} (exit ${r.status})`);
-      console.log(out.split("\n").slice(-12).join("\n"));
+  io.log(`baseline     the tests pass with no guard removed (${seconds(io.now() - started)} s)`);
+
+  let bad = 0;
+  for (const [i, m] of mutants.entries()) {
+    const overrun = () => {
+      io.log(`FAILED       overall time limit of ${seconds(limits.overallMs)} s reached at mutant ${i + 1} of ${mutants.length}: ${m.name}`);
+      io.log(`${bad + mutants.length - i} mutant(s) not killed${note}`);
+      return bad + mutants.length - i;
+    };
+    if (io.now() >= deadline) return overrun();
+    const orig = io.read(m.file);
+    const mutated = applyMutant(orig, m);
+    if (mutated === null) {
+      io.log(`CANNOT TELL  ${m.name}: guard text not found in ${m.file}`);
+      bad++;
+      continue;
+    }
+    const mutantDeadline = Math.min(io.now() + limits.perMutantMs, deadline);
+    const first = io.testsFor(m.file);
+    let result = "survived";
+    let last = null;
+    try {
+      io.hold?.(m.file, orig);
+      io.write(m.file, mutated);
+      // The covering test files first; the whole suite only when they do not fail.
+      for (const files of first.length > 0 ? [first, null] : [null]) {
+        const budget = mutantDeadline - io.now();
+        if (budget <= 0) {
+          result = "no-time";
+          break;
+        }
+        last = await io.runTests({ files, timeoutMs: budget, stopOnFail: true });
+        result = verdict(last);
+        if (result !== "survived") break;
+      }
+    } finally {
+      io.write(m.file, orig);
+      io.release?.();
+    }
+    if (result === "killed") {
+      const count = failedCount(last.status, last.out);
+      const named = /^\s*not ok \d+ - (.*)$/m.exec(last.out);
+      const which = named === null ? "a test failed" : `test "${named[1].trim()}" failed`;
+      io.log(`killed       ${m.name}: ${last.failedEarly ? `${which} (run stopped at the first failure)` : `${count} test(s) failed`}`);
+    } else if (result === "timeout") {
+      // Cut short by the step's own limit, the mutant was not given its time: that is not a kill.
+      if (io.now() >= deadline) return overrun();
+      io.log(`killed (timeout)  ${m.name}: no result within ${seconds(limits.perMutantMs)} s, process tree killed`);
+    } else if (result === "no-time") {
+      io.log(`CANNOT TELL  ${m.name}: its first tests passed and no time is left inside the per-mutant limit for the whole suite`);
+      bad++;
+    } else if (result === "cannot-tell") {
+      io.log(`CANNOT TELL  ${m.name}: the test run could not start (${last.error})`);
+      bad++;
+    } else {
+      io.log(`SURVIVED     ${m.name} (exit ${last.status})`);
+      io.log(last.out.split("\n").slice(-12).join("\n"));
       bad++;
     }
-  } finally {
-    writeFileSync(m.file, orig);
+  }
+  io.log(`time         ${seconds(io.now() - started)} s for ${mutants.length} mutants, limit ${seconds(limits.overallMs)} s`);
+  io.log(bad === 0 ? `all ${mutants.length} mutants killed${note}` : `${bad} mutant(s) not killed${note}`);
+  return bad;
+}
+
+/** Set in every test run the runner starts, so a runner reached from inside one refuses. */
+export const CHILD_ENV = "NHE_GUARD_MUTATIONS_CHILD";
+
+/** Kill a process the runner started and everything under it. The run is started as the head
+ *  of its own process group (POSIX), so the group is killed; on Windows the tree is. */
+export function killTree(pid) {
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
   }
 }
-console.log(bad === 0 ? `all ${MUTANTS.length} mutants killed` : `${bad} mutant(s) not killed`);
-process.exit(bad === 0 ? 0 : 1);
+
+/** On a stop signal (SIGINT or SIGTERM): kill the live test run's process tree and put the
+ *  mutated file back, so a cancelled run never leaves a guard removed. Exported so the script
+ *  body registers it on both signals and the tests can drive it with fakes. */
+export function stopHandler(io, { kill = killTree, write = writeFileSync } = {}) {
+  if (io.state.live.pid !== null) kill(io.state.live.pid);
+  if (io.state.held !== null) write(io.state.held.file, io.state.held.text);
+}
+
+/** Stopped from outside (a cancelled CI job, Ctrl-C): on SIGINT and on SIGTERM, run stopHandler
+ *  and leave with exit code 1, so a cancelled run never leaves a guard removed and is never
+ *  reported as a pass. The script body calls this; the tests pass fakes for on, exit and stop. */
+export const STOP_SIGNALS = Object.freeze(["SIGINT", "SIGTERM"]);
+export function onStopSignals(io, { on = (s, f) => process.on(s, f), exit = (c) => process.exit(c), stop = stopHandler } = {}) {
+  for (const signal of STOP_SIGNALS) {
+    on(signal, () => {
+      stop(io);
+      exit(1);
+    });
+  }
+}
+
+/** How long to wait for a killed tree to close its pipes before reporting without it. */
+const CLOSE_GRACE_MS = 10 * 1000;
+
+/**
+ * Run a command with a time limit. At the limit, or at the first failing test when stopOnFail
+ * is set, the whole process tree is killed. Never rejects and never waits for ever: a command
+ * that cannot start resolves with error set. The run gets its own temporary directory, removed
+ * afterwards, so a killed test run leaves nothing behind.
+ * @param {{ env: Record<string, string|undefined>, timeoutMs: number, stopOnFail?: boolean, live?: { pid: number|null } }} o
+ * @returns {Promise<{ status: number|null, out: string, timedOut: boolean, failedEarly: boolean, error: string|null }>}
+ */
+export function runBounded(cmd, args, { env, timeoutMs, stopOnFail = false, live = { pid: null } }) {
+  return new Promise((done) => {
+    const scratch = mkdtempSync(join(tmpdir(), "nhe-guard-run-"));
+    let out = "";
+    let checked = 0;
+    let timedOut = false;
+    let failedEarly = false;
+    let settled = false;
+    let timer = null;
+    let grace = null;
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      live.pid = null;
+      try {
+        rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // a leftover temporary directory does not change the result
+      }
+      done({ status, out, timedOut, failedEarly, error });
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { env: { ...env, TMPDIR: scratch, TEMP: scratch, TMP: scratch }, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (e) {
+      finish(null, e.message);
+      return;
+    }
+    live.pid = child.pid ?? null;
+    const stop = () => {
+      if (grace !== null) return;
+      if (child.pid !== undefined) killTree(child.pid);
+      grace = setTimeout(() => finish(null, null), CLOSE_GRACE_MS);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
+    const onData = (d) => {
+      out += d;
+      const end = out.lastIndexOf("\n");
+      if (!stopOnFail || failedEarly || timedOut || end <= checked) return;
+      if (sawFailure(out.slice(checked, end))) {
+        failedEarly = true;
+        clearTimeout(timer);
+        stop();
+      }
+      checked = end;
+    };
+    child.stdout.setEncoding("utf8").on("data", onData);
+    child.stderr.setEncoding("utf8").on("data", onData);
+    child.on("error", (e) => finish(null, e.message));
+    child.on("close", (status) => finish(status, null));
+  });
+}
+
+/** Test files that take long enough to be left out of the default first run. */
+export const SLOW_TESTS = ["test/installer.test.js", "test/workspace-driver.test.js"];
+
+/** The test files that cover a mutated file, run before the whole suite. A file not named here
+ *  gets the fast test files whose text names it ("/relay.js"), or every fast one when none
+ *  does. This only orders the work: a mutant these do not kill still faces the whole suite. */
+export const FIRST_TESTS = {
+  "tools/verify-installer.mjs": ["test/installer.test.js"],
+  "tools/build-installer.mjs": ["test/installer-imports.test.js", "test/installer.test.js"],
+  "tools/module-loads.mjs": ["test/module-loads.test.js", "test/installer-imports.test.js"],
+  "tools/guard-mutations.mjs": ["test/guard-mutations.test.js"],
+  "host/workspace-driver.js": ["test/workspace-driver.test.js"],
+};
+
+/** The first test files for a mutated file, out of the test files that exist. A named file that
+ *  is missing is dropped: asking node --test for it would fail and look like a kill. */
+export function firstTests(file, existing, text = null) {
+  if (FIRST_TESTS[file]) return FIRST_TESTS[file].filter((t) => existing.includes(t));
+  const fast = existing.filter((t) => !SLOW_TESTS.includes(t));
+  const base = file.includes("/") ? file.slice(file.lastIndexOf("/")) : file;
+  const near = text === null ? [] : fast.filter((t) => text(t).includes(base));
+  return near.length > 0 ? near : fast;
+}
+
+/** Real file and process access. Each test run is marked with CHILD_ENV. state records the
+ *  file that is mutated right now and the running test process, for the signal handler. */
+export function nodeIo(env = process.env, state = { held: null, live: { pid: null } }) {
+  const existing = () => readdirSync("test").filter((f) => f.endsWith(".test.js")).sort().map((f) => `test/${f}`);
+  return {
+    state,
+    read: (f) => readFileSync(f, "utf8"),
+    write: (f, t) => writeFileSync(f, t),
+    now: () => Date.now(),
+    testsFor: (file) => firstTests(file, existing(), (t) => readFileSync(t, "utf8")),
+    hold: (file, text) => {
+      state.held = { file, text };
+    },
+    release: () => {
+      state.held = null;
+    },
+    runTests: ({ files, timeoutMs, stopOnFail }) =>
+      runBounded(process.execPath, ["--test", "--test-reporter=tap", ...(files ?? [])], { env: { ...env, FORCE_COLOR: "0", NO_COLOR: "1", [CHILD_ENV]: "1" }, timeoutMs, stopOnFail, live: state.live }),
+    log: (l) => console.log(l),
+  };
+}
+
+/** The mutants a command line asks for: all of them, a group name (only mutants whose name
+ *  starts with it, e.g. `walkthrough`), or `--from <n> --count <k>` (n counted from 1) for one
+ *  slice, which the last line of the run then says. Throws on anything else. */
+export function selectMutants(argv, mutants) {
+  if (argv.length === 0) return { list: mutants, note: "" };
+  if (argv.length === 1 && !argv[0].startsWith("--")) {
+    const prefix = argv[0];
+    const list = mutants.filter((m) => m.name.startsWith(prefix));
+    if (list.length === 0) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
+    return { list, note: `group "${prefix}": ${list.length} of ${mutants.length} mutants, not the whole list` };
+  }
+  const number = (s) => (/^[1-9][0-9]*$/.test(s ?? "") ? Number(s) : null);
+  const from = argv[0] === "--from" ? number(argv[1]) : null;
+  const count = argv[2] === "--count" ? number(argv[3]) : null;
+  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
+  const list = mutants.slice(from - 1, from - 1 + count);
+  return { list, note: `slice ${from} to ${from - 1 + list.length} of ${mutants.length}, not the whole list` };
+}
+
+/** CLI body: refuses inside a test run the runner started (no recursion), else 0 or 1. */
+export async function main(env, mutants, io, opts = {}) {
+  if (env[CHILD_ENV] === "1") throw new Error("guard-mutations refuses to run inside a test run it started");
+  return (await runMutants(mutants, io, opts)) === 0 ? 0 : 1;
+}
+
+export { MUTANTS };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  let picked = null;
+  try {
+    picked = selectMutants(process.argv.slice(2), MUTANTS);
+  } catch (e) {
+    console.log(e.message);
+    process.exitCode = 2;
+  }
+  if (picked !== null) {
+    const io = nodeIo();
+    onStopSignals(io);
+    process.exitCode = await main(process.env, picked.list, io, { note: picked.note });
+  }
+}
