@@ -1,7 +1,7 @@
 {
   "contract": "tiresias.enterprise.approval/v1",
   "source_repo": "saluca-labs/nhe-relay",
-  "source_commit": "bd58b8773b2f070bc7cfb64f95fc169ab50fd013",
+  "source_commit": "19b59303e68fdd628048c207990e96b5aebeb316",
   "note": "Contract defined in nhe-relay for T1.16; source_commit is the nhe-relay commit that first holds these exact files (T1.16a, part 1 of the T1.16 stack); it must stay an ancestor of main, which test/approval-review-gaps.test.js checks. The golden signatures are real HMAC-SHA-256 values under the test-only setup key, and every signed case pins its signing input (signed_message) byte for byte. test/approval-channel.test.js runs every case on both sides against the approval channel fixture; tools/approval-conformance.mjs runs the same contract against a live approval channel.",
   "server_side": {
     "repo": "salucallc/tiresias-zt",
@@ -16,7 +16,7 @@
   "files": {
     "v1/schema.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/schema.json",
-      "sha256": "44f51d970c6fa4d22173da96146c21d9422aa83d8699beef9fc207075a3be459"
+      "sha256": "ac2871e562f96c5281eb4cd1717ec48b2ec2e4f24b9cee4e823ad3b4cbb76551"
     },
     "v1/golden.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/golden.json",
