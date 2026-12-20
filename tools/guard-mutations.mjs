@@ -437,7 +437,7 @@ export const SLOW_TESTS = ["test/installer.test.js", "test/workspace-driver.test
 export const FIRST_TESTS = {
   "tools/verify-installer.mjs": ["test/installer.test.js"],
   "tools/build-installer.mjs": ["test/installer-imports.test.js", "test/installer.test.js"],
-  "tools/module-loads.mjs": ["test/module-loads.test.js", "test/installer-imports.test.js"],
+  "tools/module-loads.mjs": ["test/module-loads.test.js"],
   "tools/guard-mutations.mjs": ["test/guard-mutations.test.js"],
   "host/workspace-driver.js": ["test/workspace-driver.test.js"],
 };
