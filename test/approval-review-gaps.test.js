@@ -117,7 +117,12 @@ try {
 }
 
 describe("T1.16a: the approval contract pin stays reachable from main", () => {
-  nodeIt("PIN.source_commit is an ancestor of HEAD and holds the vendored files byte for byte", { skip: noHistory }, () => {
+  nodeIt("PIN.source_commit is an ancestor of HEAD and holds the vendored files byte for byte", () => {
+    // The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
+    // vendored files byte for byte. A copy without git history (no .git, or a shallow clone) FAILS
+    // here, not skips: the pin is not enforced if it cannot be checked, and "cannot tell is never a pass".
+    // The CI checkout uses fetch-depth: 0 so the history is present.
+    if (noHistory) throw new Error(noHistory);
     let ancestor = true;
     try { git("merge-base", "--is-ancestor", PIN.source_commit, "HEAD"); } catch { ancestor = false; }
     expect(ancestor, `${PIN.source_commit} is not an ancestor of HEAD`).toBe(true);

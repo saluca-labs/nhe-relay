@@ -10,7 +10,7 @@ import { createServer as httpServer } from "node:http";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
-import { approvalChannel } from "./support/approval-channel-fixture.js";
+import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
 import { checkApprovalChannel } from "../tools/approval-conformance.mjs";
 
 const CONTRACT = "tiresias.enterprise.approval/v1";
@@ -20,13 +20,13 @@ const TOOL = fileURLToPath(new URL("../tools/approval-conformance.mjs", import.m
 const CRED_SHAPE = /^Bearer tzr_[0-9a-f]{16}_[0-9a-f]{64}$/;
 
 /** A fetcher for a channel that is idempotent per nonce but answers with the given status/contract/id shape. */
-function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false } = {}) {
+function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false, wrongStatus = 403 } = {}) {
   const byNonce = new Map();
   const auths = [];
   const fetcher = async (_url, init) => {
     auths.push(init.headers.authorization);
     if (!acceptAny && init.headers.authorization !== `Bearer ${TEST_RELAY_CREDENTIAL}`)
-      return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: 403 });
+      return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: wrongStatus });
     const n = JSON.parse(init.body).proposal_nonce;
     if (!byNonce.has(n)) byNonce.set(n, idPrefix + (byNonce.size + 1).toString(16).padStart(16, "0"));
     return Response.json({ contract, approval_id: byNonce.get(n), status: "pending" }, { status });
@@ -88,7 +88,58 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
     const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: null, signingKey: SIGNING_KEY });
     expect(find(results, "the signed approval is schema-valid").ok).toBe(false);
     expect(find(results, "the signed approval is schema-valid").detail).toBe("not an object");
+    expect(find(results, "the signed approval ts").ok).toBe(false);
     expect(find(results, "the signature covers").ok).toBe(false);
+  });
+
+  it("a wrong bearer answered 500 fails (a broken channel must not pass as 'refused')", async () => {
+    const { fetcher } = channelLike({ wrongStatus: 500 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+    expect(find(results, "a wrong bearer").ok).toBe(false);
+    expect(find(results, "a wrong bearer").detail).toBe("status 500");
+  });
+
+  it("a wrong bearer answered 404 fails (not found is not an auth refusal)", async () => {
+    const { fetcher } = channelLike({ wrongStatus: 404 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+    expect(find(results, "a wrong bearer").ok).toBe(false);
+  });
+
+  it("a wrong bearer answered 302 fails (a redirect is not an auth refusal)", async () => {
+    const { fetcher } = channelLike({ wrongStatus: 302 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+    expect(find(results, "a wrong bearer").ok).toBe(false);
+  });
+
+  it("a wrong bearer answered 401 passes the check (401 is a valid auth refusal)", async () => {
+    const { fetcher } = channelLike({ wrongStatus: 401 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+    expect(find(results, "a wrong bearer").ok).toBe(true);
+  });
+
+  it("a signed approval with a fractional ts fails the safe-integer check", async () => {
+    const { fetcher } = channelLike();
+    const signed = channelSign(SIGNING_KEY, { approval_id: "apr_0123456789abcdef", decision: "approve", tool: { name: "soul.memory_write", arguments: { content: "hi" } }, entity_id: "acme-ent", acting_as: "agent-007", ts: 1700000000.5 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: signed, signingKey: SIGNING_KEY });
+    expect(find(results, "the signed approval is schema-valid").ok).toBe(false);
+    expect(find(results, "the signed approval ts").ok).toBe(false);
+  });
+
+  it("a signed approval with ts above 2^53 - 1 fails the safe-integer check", async () => {
+    const { fetcher } = channelLike();
+    const signed = channelSign(SIGNING_KEY, { approval_id: "apr_0123456789abcdef", decision: "approve", tool: { name: "soul.memory_write", arguments: { content: "hi" } }, entity_id: "acme-ent", acting_as: "agent-007", ts: 9007199254740992 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: signed, signingKey: SIGNING_KEY });
+    expect(find(results, "the signed approval is schema-valid").ok).toBe(false);
+    expect(find(results, "the signed approval ts").ok).toBe(false);
+  });
+
+  it("a signed approval with a valid safe-integer ts passes both checks", async () => {
+    const { fetcher } = channelLike();
+    const signed = channelSign(SIGNING_KEY, { approval_id: "apr_0123456789abcdef", decision: "approve", tool: { name: "soul.memory_write", arguments: { content: "hi" } }, entity_id: "acme-ent", acting_as: "agent-007", ts: 1700000000 });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: signed, signingKey: SIGNING_KEY });
+    expect(find(results, "the signed approval is schema-valid").ok).toBe(true);
+    expect(find(results, "the signed approval ts").ok).toBe(true);
+    expect(find(results, "the signature covers").ok).toBe(true);
   });
 });
 

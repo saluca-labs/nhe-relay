@@ -7,7 +7,7 @@
 // grows a keyword this checker does not know turns the test red instead of passing unchecked.
 
 const KNOWN = new Set(["$schema", "$id", "$ref", "$defs", "title", "description", "type", "enum", "const",
-  "required", "properties", "additionalProperties", "pattern", "minLength", "items"]);
+  "required", "properties", "additionalProperties", "pattern", "minLength", "items", "minimum", "maximum"]);
 
 function typeOf(v) {
   if (v === null) return "null";
@@ -29,11 +29,18 @@ export function validate(root, schema, value, path = "$") {
   if (schema.enum && !schema.enum.includes(value)) errs.push(`${path}: not in enum`);
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.includes(typeOf(value))) { errs.push(`${path}: type ${typeOf(value)} not in ${types}`); return errs; }
+    const t = typeOf(value);
+    // JSON Schema: integer is a subtype of number (a number with zero fractional part).
+    const ok = types.some(tt => tt === t || (tt === "integer" && t === "number" && Number.isInteger(value)));
+    if (!ok) { errs.push(`${path}: type ${t} not in ${types}`); return errs; }
   }
   if (typeof value === "string") {
     if (schema.pattern && !new RegExp(schema.pattern).test(value)) errs.push(`${path}: pattern`);
     if (schema.minLength !== undefined && value.length < schema.minLength) errs.push(`${path}: too short`);
+  }
+  if (typeof value === "number") {
+    if (schema.minimum !== undefined && value < schema.minimum) errs.push(`${path}: below minimum ${schema.minimum}`);
+    if (schema.maximum !== undefined && value > schema.maximum) errs.push(`${path}: above maximum ${schema.maximum}`);
   }
   if (typeOf(value) === "object") {
     for (const r of schema.required ?? []) if (!(r in value)) errs.push(`${path}: missing ${r}`);

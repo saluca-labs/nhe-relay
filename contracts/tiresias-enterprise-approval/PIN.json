@@ -16,7 +16,7 @@
   "files": {
     "v1/schema.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/schema.json",
-      "sha256": "842ab0949ccf2bb57e9a42b75f0143b90c0ccfb082597882d1bd6cce932b452d"
+      "sha256": "44f51d970c6fa4d22173da96146c21d9422aa83d8699beef9fc207075a3be459"
     },
     "v1/golden.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/golden.json",

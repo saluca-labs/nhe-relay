@@ -85,12 +85,14 @@ export async function checkApprovalChannel(o) {
   add("a new proposal_nonce returns a new approval id", id1 !== null && id3 !== null && id3 !== id1, `first ${id1}, new nonce ${id3}`);
 
   const r4 = await propose(nonce(), "tzr_" + "0".repeat(16) + "_" + "0".repeat(64));
-  add("a wrong bearer credential is refused", r4.status !== 0 && r4.status !== 200, `status ${r4.status}`);
+  add("a wrong bearer credential is refused with 401 or 403", r4.status === 401 || r4.status === 403, `status ${r4.status}`);
 
   if (o.signedApproval !== undefined || o.signingKey !== undefined) {
     const a = o.signedApproval;
     const sErrs = a && typeof a === "object" ? validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, a) : ["not an object"];
     add("the signed approval is schema-valid", sErrs.length === 0, sErrs.join("; "));
+    const tsOk = a && typeof a === "object" ? Number.isSafeInteger(a.ts) : false;
+    add("the signed approval ts is a safe integer", tsOk, tsOk ? "" : a && typeof a === "object" ? `ts is ${typeof a.ts === "number" ? a.ts : typeof a.ts}` : "no signed approval");
     const key = o.signingKey;
     let sigOk = false;
     if (typeof key === "string" && key.length > 0 && sErrs.length === 0)
