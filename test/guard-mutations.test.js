@@ -453,6 +453,29 @@ describe("guard-mutations: main and the real list", () => {
         assert.deepEqual(writes, [["a.js", "original"]]);
     });
 
+    it("onStopSignals registers SIGINT and SIGTERM, each runs stopHandler and exits with 1", () => {
+        const handlers = new Map();
+        const events = [];
+        const io = { state: { live: { pid: 7 }, held: { file: "b.js", text: "kept" } } };
+        G.onStopSignals(io, { on: (s, f) => handlers.set(s, f), exit: (c) => events.push(["exit", c]), stop: (x) => events.push(["stop", x]) });
+        assert.deepEqual([...handlers.keys()].sort(), ["SIGINT", "SIGTERM"]);
+        for (const signal of ["SIGINT", "SIGTERM"]) {
+            events.length = 0;
+            handlers.get(signal)();
+            assert.deepEqual(events, [["stop", io], ["exit", 1]], `${signal}: stop then exit 1`);
+        }
+    });
+
+    it("the script body registers the stop signals before the run starts", () => {
+        const text = readFileSync("tools/guard-mutations.mjs", "utf8");
+        const body = text.slice(text.lastIndexOf("if (process.argv[1]"));
+        const io = body.indexOf("const io = nodeIo();");
+        const registered = body.search(/\bonStopSignals\(io\);/);
+        const run = body.indexOf("await main(");
+        assert.ok(io >= 0 && run > io, "script body: no nodeIo() before main()");
+        assert.ok(registered > io && registered < run, "script body: onStopSignals(io) is not called between nodeIo() and main()");
+    });
+
     it("every entry in the real list names a guard that is present in its file, and changes it", { skip: underRunner && "inside a guard-mutations run" }, () => {
         assert.ok(G.MUTANTS.length > 80, `only ${G.MUTANTS.length} mutants`);
         const names = new Set();

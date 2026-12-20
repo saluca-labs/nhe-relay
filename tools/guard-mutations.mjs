@@ -111,7 +111,7 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
-  // G1-G5: the runner's own limits (Worker CI at aee4736f98db waited six hours on I57). The
+  // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
   { name: "runner G2: mutants run although the tests fail with no guard removed", file: "tools/guard-mutations.mjs", from: "if (why " + "!== null) {", to: "if (false) {" },
@@ -120,6 +120,9 @@ const MUTANTS = [
   { name: "runner G5: a run cut short by the overall limit reported as a kill", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n      io.log(`killed (timeout)", to: "io.log(`killed (timeout)" },
   { name: "runner G6: a suite run with no time left reported as a kill", file: "tools/guard-mutations.mjs", from: "result = " + '"no-time";', to: 'result = "timeout";' },
   { name: "runner G7: a stop signal neither kills the test run nor restores the file", file: "tools/guard-mutations.mjs", from: "if (io.state.live.pid !== null) " + "kill(io.state.live.pid);\n  if (io.state.held !== null) " + "write(io.state.held.file, io.state.held.text);", to: "" },
+  { name: "runner G8: a stop signal is registered but does nothing", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "" },
+  { name: "runner G9: a stop signal does not end the run with exit code 1", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "stop(io);" },
+  { name: "runner G10: the script body never registers the stop signals", file: "tools/guard-mutations.mjs", from: "onStopSignals" + "(io);\n    process.exitCode", to: "process.exitCode" },
 ];
 
 // The runner below is split into small exported functions with its file and process access
@@ -300,6 +303,19 @@ export function stopHandler(io, { kill = killTree, write = writeFileSync } = {})
   if (io.state.held !== null) write(io.state.held.file, io.state.held.text);
 }
 
+/** Stopped from outside (a cancelled CI job, Ctrl-C): on SIGINT and on SIGTERM, run stopHandler
+ *  and leave with exit code 1, so a cancelled run never leaves a guard removed and is never
+ *  reported as a pass. The script body calls this; the tests pass fakes for on, exit and stop. */
+export const STOP_SIGNALS = Object.freeze(["SIGINT", "SIGTERM"]);
+export function onStopSignals(io, { on = (s, f) => process.on(s, f), exit = (c) => process.exit(c), stop = stopHandler } = {}) {
+  for (const signal of STOP_SIGNALS) {
+    on(signal, () => {
+      stop(io);
+      exit(1);
+    });
+  }
+}
+
 /** How long to wait for a killed tree to close its pipes before reporting without it. */
 const CLOSE_GRACE_MS = 10 * 1000;
 
@@ -452,14 +468,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   if (picked !== null) {
     const io = nodeIo();
-    // Stopped from outside (a cancelled CI job, Ctrl-C): kill the test run and put the mutated
-    // file back before leaving, so a cancelled run never leaves a guard removed.
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      process.on(signal, () => {
-        stopHandler(io);
-        process.exit(1);
-      });
-    }
+    onStopSignals(io);
     process.exitCode = await main(process.env, picked.list, io, { note: picked.note });
   }
 }
