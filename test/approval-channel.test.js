@@ -76,3 +76,25 @@ describe("T1.16 golden contract cases executed on both sides (rework gap 3)", ()
     }
   });
 });
+
+describe("T1.16 signed approval ts is a safe integer (acceptance 5)", () => {
+  const base = GOLDEN.cases.find(c => c.name === "signed_approval_approve").signed_approval;
+  const withTs = ts => validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, { ...base, ts });
+
+  it("a fractional ts is rejected", () => {
+    expect(withTs(base.ts + 0.5).length > 0).toBe(true);
+    expect(withTs(1.25).length > 0).toBe(true);
+  });
+
+  it("a ts above 2^53-1 is rejected, and below -(2^53-1)", () => {
+    expect(withTs(2 ** 53).length > 0).toBe(true);
+    expect(withTs(2 ** 60).length > 0).toBe(true);
+    expect(withTs(-(2 ** 53)).length > 0).toBe(true);
+  });
+
+  it("the safe-integer bounds themselves are accepted", () => {
+    expect(withTs(Number.MAX_SAFE_INTEGER)).toEqual([]);
+    expect(withTs(Number.MIN_SAFE_INTEGER)).toEqual([]);
+    expect(withTs(0)).toEqual([]);
+  });
+});
