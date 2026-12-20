@@ -4,7 +4,7 @@
 // Confirms the tests can fail: removes one guard at a time, runs the tests under `node --test`
 // and expects at least one of them to fail. Restores every file afterwards, even on error.
 //
-// Usage: node tools/guard-mutations.mjs [--from <n> --count <k>]
+// Usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]
 //   exit 0  every mutant was killed
 //   exit 1  a mutant survived, a guard was not found, a run could not start, the tests do not
 //           pass before any guard is removed, or the overall time limit was reached
@@ -143,7 +143,7 @@ const MUTANTS = [
   { name: "installer I85: a string escape that cannot be read accepted", file: "tools/module-loads.mjs", from: 'if (value === null) refuse("unclassified", ', to: 'if (false) refuse("unclassified", ' },
   { name: "installer I87: a character that is not JavaScript skipped, not refused", file: "tools/module-loads.mjs", from: "if (v === undefined) cannot(i, ", to: "if (v === undefined && ++i) continue;\n            if (false) cannot(i, " },
   { name: "installer I89: a dynamic import's specifier not recorded", file: "tools/module-loads.mjs", from: 'add(i + 2, i);\n            } else if (p(i + 1, ".")) {', to: '} else if (p(i + 1, ".")) {' },
-  // G1-G5: the runner's own limits (Worker CI at aee4736f98db waited six hours on I57). The
+  // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
   { name: "runner G2: mutants run although the tests fail with no guard removed", file: "tools/guard-mutations.mjs", from: "if (why " + "!== null) {", to: "if (false) {" },
@@ -151,6 +151,10 @@ const MUTANTS = [
   { name: "runner G4: the process tree left running at the time limit", file: "tools/guard-mutations.mjs", from: "timedOut = true;\n      stop();", to: "timedOut = true;" },
   { name: "runner G5: a run cut short by the overall limit reported as a kill", file: "tools/guard-mutations.mjs", from: "if (io.now() >= deadline) return overrun();\n      io.log(`killed (timeout)", to: "io.log(`killed (timeout)" },
   { name: "runner G6: a suite run with no time left reported as a kill", file: "tools/guard-mutations.mjs", from: "result = " + '"no-time";', to: 'result = "timeout";' },
+  { name: "runner G7: a stop signal neither kills the test run nor restores the file", file: "tools/guard-mutations.mjs", from: "if (io.state.live.pid !== null) " + "kill(io.state.live.pid);\n  if (io.state.held !== null) " + "write(io.state.held.file, io.state.held.text);", to: "" },
+  { name: "runner G8: a stop signal is registered but does nothing", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "" },
+  { name: "runner G9: a stop signal does not end the run with exit code 1", file: "tools/guard-mutations.mjs", from: "stop(io);\n      " + "exit(1);", to: "stop(io);" },
+  { name: "runner G10: the script body never registers the stop signals", file: "tools/guard-mutations.mjs", from: "onStopSignals" + "(io);\n    process.exitCode", to: "process.exitCode" },
 ];
 
 // The runner below is split into small exported functions with its file and process access
@@ -323,6 +327,27 @@ export function killTree(pid) {
   }
 }
 
+/** On a stop signal (SIGINT or SIGTERM): kill the live test run's process tree and put the
+ *  mutated file back, so a cancelled run never leaves a guard removed. Exported so the script
+ *  body registers it on both signals and the tests can drive it with fakes. */
+export function stopHandler(io, { kill = killTree, write = writeFileSync } = {}) {
+  if (io.state.live.pid !== null) kill(io.state.live.pid);
+  if (io.state.held !== null) write(io.state.held.file, io.state.held.text);
+}
+
+/** Stopped from outside (a cancelled CI job, Ctrl-C): on SIGINT and on SIGTERM, run stopHandler
+ *  and leave with exit code 1, so a cancelled run never leaves a guard removed and is never
+ *  reported as a pass. The script body calls this; the tests pass fakes for on, exit and stop. */
+export const STOP_SIGNALS = Object.freeze(["SIGINT", "SIGTERM"]);
+export function onStopSignals(io, { on = (s, f) => process.on(s, f), exit = (c) => process.exit(c), stop = stopHandler } = {}) {
+  for (const signal of STOP_SIGNALS) {
+    on(signal, () => {
+      stop(io);
+      exit(1);
+    });
+  }
+}
+
 /** How long to wait for a killed tree to close its pipes before reporting without it. */
 const CLOSE_GRACE_MS = 10 * 1000;
 
@@ -438,14 +463,21 @@ export function nodeIo(env = process.env, state = { held: null, live: { pid: nul
   };
 }
 
-/** The mutants a command line asks for: all of them, or `--from <n> --count <k>` (n counted
- *  from 1) for one slice, which the last line of the run then says. Throws on anything else. */
+/** The mutants a command line asks for: all of them, a group name (only mutants whose name
+ *  starts with it, e.g. `walkthrough`), or `--from <n> --count <k>` (n counted from 1) for one
+ *  slice, which the last line of the run then says. Throws on anything else. */
 export function selectMutants(argv, mutants) {
   if (argv.length === 0) return { list: mutants, note: "" };
+  if (argv.length === 1 && !argv[0].startsWith("--")) {
+    const prefix = argv[0];
+    const list = mutants.filter((m) => m.name.startsWith(prefix));
+    if (list.length === 0) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
+    return { list, note: `group "${prefix}": ${list.length} of ${mutants.length} mutants, not the whole list` };
+  }
   const number = (s) => (/^[1-9][0-9]*$/.test(s ?? "") ? Number(s) : null);
   const from = argv[0] === "--from" ? number(argv[1]) : null;
   const count = argv[2] === "--count" ? number(argv[3]) : null;
-  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [--from <n> --count <k>]");
+  if (argv.length !== 4 || from === null || count === null || from > mutants.length) throw new Error("usage: node tools/guard-mutations.mjs [group | --from <n> --count <k>]");
   const list = mutants.slice(from - 1, from - 1 + count);
   return { list, note: `slice ${from} to ${from - 1 + list.length} of ${mutants.length}, not the whole list` };
 }
@@ -468,15 +500,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   if (picked !== null) {
     const io = nodeIo();
-    // Stopped from outside (a cancelled CI job, Ctrl-C): kill the test run and put the mutated
-    // file back before leaving, so a cancelled run never leaves a guard removed.
-    for (const signal of ["SIGINT", "SIGTERM"]) {
-      process.on(signal, () => {
-        if (io.state.live.pid !== null) killTree(io.state.live.pid);
-        if (io.state.held !== null) writeFileSync(io.state.held.file, io.state.held.text);
-        process.exit(1);
-      });
-    }
+    onStopSignals(io);
     process.exitCode = await main(process.env, picked.list, io, { note: picked.note });
   }
 }

@@ -390,6 +390,15 @@ describe("guard-mutations: which tests run first, and slices", () => {
         }
     });
 
+    it("selectMutants: a group name picks only mutants whose name starts with it", () => {
+        const wt = G.selectMutants(["walkthrough"], G.MUTANTS);
+        assert.ok(wt.list.length > 0, "no walkthrough mutants found");
+        assert.ok(wt.list.every((m) => m.name.startsWith("walkthrough")), "a non-walkthrough mutant slipped in");
+        assert.ok(wt.list.length < G.MUTANTS.length, "the group is the whole list");
+        assert.match(wt.note, /^group "walkthrough"/);
+        assert.throws(() => G.selectMutants(["nonexistent-group"], G.MUTANTS), /^Error: usage: /);
+    });
+
     it("a slice says so on its last line, so it is never read as the whole list", async () => {
         const f = fakeIo(new Map([["a.js", "G;"]]), [run({ status: 1, out: "# fail 1" })]);
         assert.equal(await G.runMutants([{ name: "m", file: "a.js", from: "G;", to: "" }], f.io, { limits: LIMITS, note: "slice 2 to 2 of 5, not the whole list" }), 0);
@@ -428,6 +437,43 @@ describe("guard-mutations: main and the real list", () => {
         io.release();
         assert.equal(io.state.held, null);
         assert.ok(io.now() > 1_700_000_000_000);
+    });
+
+    it("stopHandler kills the live test run and restores the held mutated file", () => {
+        const killed = [];
+        const writes = [];
+        const live = { state: { live: { pid: 4242 }, held: { file: "a.js", text: "original" } } };
+        G.stopHandler(live, { kill: (pid) => killed.push(pid), write: (f, txt) => writes.push([f, txt]) });
+        assert.deepEqual(killed, [4242]);
+        assert.deepEqual(writes, [["a.js", "original"]]);
+
+        const idle = { state: { live: { pid: null }, held: null } };
+        G.stopHandler(idle, { kill: (pid) => killed.push(pid), write: (f, txt) => writes.push([f, txt]) });
+        assert.deepEqual(killed, [4242]);
+        assert.deepEqual(writes, [["a.js", "original"]]);
+    });
+
+    it("onStopSignals registers SIGINT and SIGTERM, each runs stopHandler and exits with 1", () => {
+        const handlers = new Map();
+        const events = [];
+        const io = { state: { live: { pid: 7 }, held: { file: "b.js", text: "kept" } } };
+        G.onStopSignals(io, { on: (s, f) => handlers.set(s, f), exit: (c) => events.push(["exit", c]), stop: (x) => events.push(["stop", x]) });
+        assert.deepEqual([...handlers.keys()].sort(), ["SIGINT", "SIGTERM"]);
+        for (const signal of ["SIGINT", "SIGTERM"]) {
+            events.length = 0;
+            handlers.get(signal)();
+            assert.deepEqual(events, [["stop", io], ["exit", 1]], `${signal}: stop then exit 1`);
+        }
+    });
+
+    it("the script body registers the stop signals before the run starts", () => {
+        const text = readFileSync("tools/guard-mutations.mjs", "utf8");
+        const body = text.slice(text.lastIndexOf("if (process.argv[1]"));
+        const io = body.indexOf("const io = nodeIo();");
+        const registered = body.search(/\bonStopSignals\(io\);/);
+        const run = body.indexOf("await main(");
+        assert.ok(io >= 0 && run > io, "script body: no nodeIo() before main()");
+        assert.ok(registered > io && registered < run, "script body: onStopSignals(io) is not called between nodeIo() and main()");
     });
 
     it("every entry in the real list names a guard that is present in its file, and changes it", { skip: underRunner && "inside a guard-mutations run" }, () => {
