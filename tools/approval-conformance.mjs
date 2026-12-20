@@ -118,4 +118,6 @@ async function main(argv) {
   return results.every(r => r.ok) ? 0 : 1;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exit(await main(process.argv.slice(2)));
+// exitCode, not process.exit(): exiting while fetch's keep-alive sockets close aborts Node on Windows
+// (libuv assertion, exit 0xC0000409) even when every check passed.
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = await main(process.argv.slice(2));
