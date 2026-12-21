@@ -93,6 +93,50 @@ describe("module-loads: tokenize", () => {
             assert.throws(() => tokenize(text), (e) => e instanceof ScanRefusal && e.kind === "unclassified" && why.test(e.message), text);
         }
     });
+
+    // Review of PR #22 at fdf4ad768e7f. Node runs the load in the texts of the next three tests, as
+    // CommonJS, and the scan used to return [] for them: the misread token swallowed the call.
+    const LOAD = 'require("node:https");';
+    const refusedFor = (text, why) => assert.throws(() => scanLoads(text), (e) => e instanceof ScanRefusal && e.kind === "unclassified" && why.test(e.message), JSON.stringify(text));
+
+    it("refuses a slash that would divide but is first on its line: a statement may have ended before it", () => {
+        const why = /a slash first on its line after a value \(division or regular expression: not decided\)/;
+        for (const head of ["let x", "var x, y", "a: { if (0) break a", "a: do { if (0) continue a", 'import "./x.js"', "let x // c", "let x /* c */"]) {
+            const tail = head.startsWith("a: do") ? "\n} while (0)" : head.startsWith("a: ") ? "\n}" : "";
+            refusedFor(`${head}\n/'/.test(1); ${LOAD} //'${tail}`, why);
+        }
+        for (const gap of ["\r", "\u2028", "\u2029", "/*\n*/", "/*\u2028*/ "]) refusedFor(`let x${gap}/'/.test(1); ${LOAD} //'`, why);
+        refusedFor("a = (1)\n/ 2;", why);
+        assert.deepEqual(kinds("a = b /\nc / `\n` / d"), ["id:a", "punct:=", "id:b", "punct:/", "id:c", "punct:/", "tpl:`\n`", "punct:/", "id:d"]);
+        assert.deepEqual(kinds("a = [\n/x/,\n/y/]"), ["id:a", "punct:=", "punct:[", "regex:/x/", "punct:,", "regex:/y/", "punct:]"]);
+    });
+
+    it("refuses a slash after await or yield, which CommonJS may use as plain names", () => {
+        for (const name of ["await", "yield"]) {
+            const why = new RegExp(`a slash after "${name}" \\(division or regular expression: not decided\\)`);
+            refusedFor(`var ${name} = 1, g = 1; ${name} / g + '/'; ${LOAD} //'`, why);
+            refusedFor(`var ${name} = 1, g = 1; ${name} /g; eval("1"); 1/g;`, why);
+            assert.equal(kindOf(`o.${name} / 2 / 3;`), "accepted");
+        }
+    });
+
+    it("refuses the HTML-like comments of CommonJS: <!-- anywhere, --> first on its line", () => {
+        const open = /an HTML-like comment \(<!--\)/;
+        const close = /an HTML-like comment \(-->\)/;
+        const rest = ` \`\n${LOAD} // \``;
+        refusedFor(`<!--${rest}`, open);
+        refusedFor(`a = 1; <!--${rest}`, open);
+        for (const before of ["", " ", "/* c */ ", "a = 1;\n", "a = 1;\n /* c */ ", "a = 1; /*\n*/ ", "a = 1;\u2028", "a = 1; // c\n"]) refusedFor(`${before}-->${rest}`, close);
+        assert.equal(kindOf("while (n --> 0) f(n);"), "accepted", "not first on its line: -- then >");
+        assert.equal(kindOf("a = '<!--';\nb = `\n-->`; // <!-- -->\n/* <!--\n--> */ c = /<!--/;"), "accepted", "inside a string, template, comment or regular expression");
+    });
+
+    it("every line end closes a line comment and a hashbang, U+2028 and U+2029 included", () => {
+        for (const end of ["\n", "\r", "\r\n", "\u2028", "\u2029"]) {
+            assert.deepEqual(scanLoads(`// c${end}${LOAD}`), ["node:https"], JSON.stringify(end));
+            assert.deepEqual(scanLoads(`#!/usr/bin/env node${end}${LOAD}`), ["node:https"], JSON.stringify(end));
+        }
+    });
 });
 
 describe("module-loads: cook", () => {

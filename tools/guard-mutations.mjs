@@ -163,6 +163,15 @@ const MUTANTS = [
   { name: "installer I104: an import clause from the bare module specifier not checked", file: "tools/module-loads.mjs", from: "if (!LOADER_MODULES.includes(specs[at])) return;", to: "if (specs[at] !== LOADER_MODULE) return;" },
   // I105: review of PR #22 at 87cdfbeb2c4c, a malformed namespace import.
   { name: "installer I105: a namespace import missing its as or its name accepted", file: "tools/module-loads.mjs", from: 'if (!id(k + 1, "as") || !is(k + 2, "id")) fail();', to: 'if (!id(k + 1, "as") && !is(k + 2, "id")) fail();' },
+  // I106-I113: review of PR #22 at fdf4ad768e7f, a slash after a line end, await and yield as names, HTML-like comments, U+2028 and U+2029.
+  { name: "installer I106: a slash first on its line after a value read as a division", file: "tools/module-loads.mjs", from: 'if (firstOnLine()) cannot(', to: "if (false) cannot(" },
+  { name: "installer I107: a slash after await or yield read as a regular expression", file: "tools/module-loads.mjs", from: '"do", "else"]);', to: '"do", "else", "await", "yield"]);' },
+  { name: "installer I108: a slash after await or yield read as a division", file: "tools/module-loads.mjs", from: '"get", "set", "await", "yield",', to: '"get", "set",' },
+  { name: "installer I109: the comment <!-- read as code", file: "tools/module-loads.mjs", from: 'text.startsWith("<!--", i)', to: "false" },
+  { name: "installer I110: the comment --> read as code", file: "tools/module-loads.mjs", from: 'text.startsWith("-->", i) && firstOnLine()', to: "false" },
+  { name: "installer I111: --> at the start of the file read as code", file: "tools/module-loads.mjs", from: "return prev === undefined || LINE_END", to: "return prev !== undefined && LINE_END" },
+  { name: "installer I112: U+2028 and U+2029 not read as line ends", file: "tools/module-loads.mjs", from: "const LINE_END = /[\\n\\r\\u2028\\u2029]/;", to: "const LINE_END = /[\\n\\r]/;" },
+  { name: "installer I113: a line comment runs past U+2028 and U+2029", file: "tools/module-loads.mjs", from: '} else if (c === "/" && text[i + 1] === "/") {\n            while (i < n && !LINE_END.test(text[i])) i++;', to: '} else if (c === "/" && text[i + 1] === "/") {\n            while (i < n && !/[\\n\\r]/.test(text[i])) i++;' },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },

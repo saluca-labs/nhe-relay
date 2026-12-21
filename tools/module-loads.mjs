@@ -40,7 +40,9 @@
 // Cannot tell is never a pass: a file the tokenizer cannot fully read (an unterminated string,
 // template, comment or regular expression, an identifier written with an escape, a character
 // that is not JavaScript, an unbalanced bracket, a slash it cannot decide between division and
-// a regular expression, a loader word inside a regular expression literal) is refused whole.
+// a regular expression, a loader word inside a regular expression literal, an HTML-like comment)
+// is refused whole. The file may run as CommonJS, so what only CommonJS allows counts as well:
+// await and yield as plain names, and the comments <!-- and -->.
 //
 // Limits, stated so nobody reads more into it: this is not a JavaScript parser and not a
 // sandbox. It does not prove the file is valid JavaScript. A loader reached without naming it
@@ -77,12 +79,13 @@ const PUNCTUATORS = [
 
 // What a slash means depends on the token before it. After a value it divides; after an
 // operator or one of these keywords it opens a regular expression.
-const REGEX_AFTER = new Set(["return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else", "await", "yield"]);
+const REGEX_AFTER = new Set(["return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else"]);
 const VALUE_WORDS = new Set(["this", "super", "null", "true", "false"]);
 // Words after which a slash is not decided here: the file is refused rather than guessed.
+// await and yield are operators in some code and plain names in other (CommonJS) code.
 const UNDECIDED_BEFORE_SLASH = new Set([
     "break", "catch", "class", "const", "continue", "debugger", "default", "enum", "export", "extends", "finally", "for", "function", "if",
-    "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set",
+    "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set", "await", "yield",
     "implements", "interface", "package", "private", "protected", "public",
 ]);
 const CONTROL_HEADS = new Set(["if", "while", "for", "with"]);
@@ -101,6 +104,13 @@ export function tokenize(text) {
     const where = (p) => `line ${text.slice(0, p).split("\n").length}`;
     const cannot = (p, what) => refuse("unclassified", `${what} at ${where(p)}`);
     const isProperty = (k) => k >= 0 && T[k].t === "punct" && (T[k].v === "." || T[k].v === "?." || T[k].v === "#");
+
+    /** True when only white space and comments stand between the start of a line and this point.
+     *  A line end inside a block comment counts, as it does in the language. */
+    const firstOnLine = () => {
+        const prev = T[T.length - 1];
+        return prev === undefined || LINE_END.test(text.slice(prev.pos + prev.v.length, i));
+    };
 
     /** One chunk of a template literal, from start (a backtick or the closing brace of a
      *  substitution) up to the closing backtick or the next substitution. */
@@ -154,6 +164,9 @@ export function tokenize(text) {
             i = end + 2;
         } else if (c === "/") {
             if (slash() === "div") {
+                // The statement may have ended before the line did (let x, break a, import "./x.js"):
+                // then this slash opens a regular expression.
+                if (firstOnLine()) cannot(i, "a slash first on its line after a value (division or regular expression: not decided)");
                 const v = text[i + 1] === "=" ? "/=" : "/";
                 T.push({ t: "punct", v, pos: i });
                 i += v.length;
@@ -214,6 +227,11 @@ export function tokenize(text) {
         } else if (c === "\\") {
             // requ\u0069re is a valid way to write require. No name written with an escape is read.
             cannot(i, "an identifier written with an escape");
+        } else if (text.startsWith("<!--", i)) {
+            // CommonJS code reads the rest of the line as a comment; a module does not.
+            cannot(i, "an HTML-like comment (<!--)");
+        } else if (text.startsWith("-->", i) && firstOnLine()) {
+            cannot(i, "an HTML-like comment (-->)");
         } else {
             let v = PUNCTUATORS.find((p) => text.startsWith(p, i));
             if (v === undefined) cannot(i, `a character that is not JavaScript (U+${text.codePointAt(i).toString(16).toUpperCase().padStart(4, "0")})`);
