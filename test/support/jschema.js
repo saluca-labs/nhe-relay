@@ -30,7 +30,6 @@ export function validate(root, schema, value, path = "$") {
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     const t = typeOf(value);
-    // JSON Schema: integer is a subtype of number (a number with zero fractional part).
     const ok = types.some(tt => tt === t || (tt === "integer" && t === "number" && Number.isInteger(value)));
     if (!ok) { errs.push(`${path}: type ${t} not in ${types}`); return errs; }
   }

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// T1.16 security review (PR #12 at 6a39dcdf8d69), gaps the reviewer named:
-//   3. the contract was proven only against the relay's own fixture, with no check a live
-//      approval channel can be held to (signing input bytes, proposal_nonce idempotency);
+// T1.16: the approval contract pin is real and stays reachable from main.
 
 import { describe, it, expect } from "./expect.js";
 import { readFileSync } from "node:fs";
@@ -11,7 +9,6 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { it as nodeIt } from "node:test";
 
-// A copy with one planted pin fault when approval-channel-mutants.test.js runs this file.
 const DIR = process.env.APPROVAL_CONTRACT_UNDER_TEST
   ? new URL(process.env.APPROVAL_CONTRACT_UNDER_TEST)
   : new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
@@ -31,7 +28,6 @@ describe("T1.16a: the approval contract pin", () => {
   });
 });
 
-// A commit only on an unmerged branch (PR 12's b1c396f) fails the test below.
 const ROOT = new URL("..", import.meta.url);
 const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"], timeout: 180_000 });
 const isShallow = () => git("rev-parse", "--is-shallow-repository").toString().trim() !== "false";
@@ -47,11 +43,8 @@ try {
 
 describe("T1.16a: the approval contract pin stays reachable from main", () => {
   nodeIt("PIN.source_commit is an ancestor of HEAD and holds the vendored files byte for byte", () => {
-    // The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
-    // vendored files byte for byte. A copy without git history (no .git, or a shallow clone whose
-    // history cannot be fetched) FAILS here, not skips: the pin is not enforced if it cannot be
-    // checked, and "cannot tell is never a pass". Worker CI checks out with fetch-depth: 0; the
-    // shared merge gate checks out with depth 1, so the block above fetches the rest first.
+    // A copy without history FAILS, never skips: "cannot tell is never a pass". The merge gate checks
+    // out with depth 1, so the block above fetches the rest first.
     if (noHistory) throw new Error(noHistory);
     let ancestor = true;
     try { git("merge-base", "--is-ancestor", PIN.source_commit, "HEAD"); } catch { ancestor = false; }

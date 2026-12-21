@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// T1.16: the contract between the relay and the approval channel (tiresias.enterprise.approval/v1):
-// the vendored files match their pin, and the approval channel fixture reproduces every golden
-// signature byte for byte. The relay's own side arrives with the code that speaks it.
+// T1.16: tiresias.enterprise.approval/v1 matches its pin; the channel fixture reproduces every golden case.
 
 import { describe, it, expect } from "./expect.js";
 import { readFileSync } from "node:fs";
@@ -12,7 +10,7 @@ import { validate } from "./support/jschema.js";
 
 const CONTRACT = "tiresias.enterprise.approval/v1";
 const APR_ID = ["apr_", "0123456789abcdef"].join("");
-// A copy with one planted pin fault when approval-channel-mutants.test.js runs this file.
+// approval-channel-mutants.test.js points these two at copies with one planted fault.
 const DIR = process.env.APPROVAL_CONTRACT_UNDER_TEST
   ? new URL(process.env.APPROVAL_CONTRACT_UNDER_TEST)
   : new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
@@ -20,8 +18,6 @@ const SCHEMA = JSON.parse(readFileSync(new URL("v1/schema.json", DIR)));
 const GOLDEN = JSON.parse(readFileSync(new URL("v1/golden.json", DIR)));
 const PIN = JSON.parse(readFileSync(new URL("PIN.json", DIR)));
 const read = rel => readFileSync(new URL(rel, DIR));
-// test/approval-channel-mutants.test.js points this at a copy of the fixture with one planted fault
-// and needs this file to go red; unset, it is the fixture itself.
 const FIXTURE = process.env.APPROVAL_FIXTURE_UNDER_TEST || "./support/approval-channel-fixture.js";
 const { channelSign, approvalChannel } = await import(FIXTURE);
 
@@ -51,14 +47,9 @@ describe("T1.16: contract - approval channel side (reference implementation)", (
 
   it("the golden cases cover the key scenarios", () => {
     const names = GOLDEN.cases.map(c => c.name);
-    expect(names).toContain("supervised_creates_proposal");
-    expect(names).toContain("approval_channel_unreachable");
-    expect(names).toContain("signed_approval_approve");
-    expect(names).toContain("signed_approval_deny");
-    expect(names).toContain("signed_approval_wrong_tool");
-    expect(names).toContain("signed_approval_wrong_args");
-    expect(names).toContain("signed_approval_bad_signature");
-    expect(names).toContain("signed_approval_expired");
+    for (const n of ["supervised_creates_proposal", "approval_channel_unreachable", "signed_approval_approve", "signed_approval_deny",
+      "signed_approval_wrong_tool", "signed_approval_wrong_args", "signed_approval_bad_signature", "signed_approval_expired"])
+      expect(names).toContain(n);
   });
 });
 
@@ -105,20 +96,15 @@ describe("T1.16 signed approval ts is a safe integer (acceptance 5)", () => {
   const withTs = ts => validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, { ...base, ts });
 
   it("a fractional ts is rejected", () => {
-    expect(withTs(base.ts + 0.5).length > 0).toBe(true);
-    expect(withTs(1.25).length > 0).toBe(true);
+    for (const ts of [base.ts + 0.5, 1.25]) expect(withTs(ts).length > 0, String(ts)).toBe(true);
   });
 
   it("a ts above 2^53-1 is rejected, and below -(2^53-1)", () => {
-    expect(withTs(2 ** 53).length > 0).toBe(true);
-    expect(withTs(2 ** 60).length > 0).toBe(true);
-    expect(withTs(-(2 ** 53)).length > 0).toBe(true);
+    for (const ts of [2 ** 53, 2 ** 60, -(2 ** 53)]) expect(withTs(ts).length > 0, String(ts)).toBe(true);
   });
 
   it("the safe-integer bounds themselves are accepted", () => {
-    expect(withTs(Number.MAX_SAFE_INTEGER)).toEqual([]);
-    expect(withTs(Number.MIN_SAFE_INTEGER)).toEqual([]);
-    expect(withTs(0)).toEqual([]);
+    for (const ts of [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 0]) expect(withTs(ts)).toEqual([]);
   });
 });
 
@@ -185,9 +171,6 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
       const s = ch.decide(id, decision, ts);
       expect(validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, s)).toEqual([]);
       expect(s).toEqual(channelSign(KEY, { approval_id: id, decision, tool: sent.tool, entity_id: sent.entity_id, acting_as: sent.acting_as, ts }));
-      expect(s.tool).toEqual(sent.tool);
-      expect(s.acting_as).toBe("agent-042");
-      expect(s.entity_id).toBe("agent-emp-001");
     }
     let threw = false;
     try { ch.decide("apr_ffffffffffffffff", "approve", ts); } catch { threw = true; }

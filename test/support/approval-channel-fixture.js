@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// The approval channel's side of tiresias.enterprise.approval/v1, as a test fixture
-// (T1.16). It plays tiresias-zt POST /cp/enterprise/approval (built by T1.32): it checks every
-// proposal against the contract schema, is idempotent on proposal_nonce (the same nonce
-// returns the same approval id, a new nonce always gets a NEW approval id) and, when the
-// test plays the human, signs the decision over the tool and arguments of the proposal it
-// actually received. It shares no code with the relay's verifier: the signer below is
-// written from the contract text, so a relay that drifts from the contract fails here.
+// Test fixture (T1.16) for the approval channel side of tiresias.enterprise.approval/v1, playing
+// tiresias-zt POST /cp/enterprise/approval (T1.32): schema-checked, idempotent on proposal_nonce, and
+// signing over the proposal it received. Written from the contract text, sharing no relay code.
 
 import { readFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
