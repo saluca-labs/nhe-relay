@@ -196,6 +196,18 @@ describe("module-loads: scanLoads", () => {
         assert.deepEqual(scanLoads(`import { createRequire } from ${BARE};\nconst rq = createRequire(import.meta.url);\nrq("./b.js");`), ["module", "./b.js"]);
     });
 
+    it("a namespace import is * as NAME: without the as, or without the name, it is refused", () => {
+        // Review of PR #22 at 87cdfbeb2c4c: each text breaks one half of the check and only that half.
+        const refused = [
+            'import * xx m from "./x.js";',
+            'import * as 1 from "./x.js";',
+            'import d, * xx m from "./x.js";',
+            'import d, * as 1 from "./x.js";',
+        ];
+        for (const text of refused) assert.equal(kindOf(text), "hidden", text);
+        assert.deepEqual(scanLoads('import * as m from "./x.js";\nimport d, * as n from "./y.js";'), ["./x.js", "./y.js"]);
+    });
+
     it("a createRequire variable never leaves its file: no export, so every call to it is scanned here", () => {
         // C2 audit of PR #22 at 59b158346d33: with `export const rq = createRequire(...)` accepted,
         // another file's `import { rq } from "./a.js"; rq("left-pad")` scans as only ["./a.js"].

@@ -161,6 +161,8 @@ const MUTANTS = [
   { name: "installer I102: the parenthesis after for await read as a call", file: "tools/module-loads.mjs", from: "|| forAwait });", to: " });" },
   { name: "installer I103: the bare module specifier not treated as node:module", file: "tools/module-loads.mjs", from: 'export const LOADER_MODULES = [LOADER_MODULE, "module"];', to: "export const LOADER_MODULES = [LOADER_MODULE];" },
   { name: "installer I104: an import clause from the bare module specifier not checked", file: "tools/module-loads.mjs", from: "if (!LOADER_MODULES.includes(specs[at])) return;", to: "if (specs[at] !== LOADER_MODULE) return;" },
+  // I105: review of PR #22 at 87cdfbeb2c4c, a malformed namespace import.
+  { name: "installer I105: a namespace import missing its as or its name accepted", file: "tools/module-loads.mjs", from: 'if (!id(k + 1, "as") || !is(k + 2, "id")) fail();', to: 'if (!id(k + 1, "as") && !is(k + 2, "id")) fail();' },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
