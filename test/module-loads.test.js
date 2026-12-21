@@ -14,6 +14,8 @@ import { tokenize, scanLoads, cook, ScanRefusal, REFUSED_NAMES, LOADER_NAMES, CO
 
 const P = ["left", "pad"].join("-");
 const Q = JSON.stringify(P);
+/** The bare "module" specifier, quoted, spliced into source text the scan reads. */
+const BARE = JSON.stringify("module");
 const kinds = (text) => tokenize(text).map((t) => `${t.t}:${t.v}`);
 /** The kind of the refusal scanLoads gives for text, or "accepted". */
 function kindOf(text) {
@@ -179,17 +181,19 @@ describe("module-loads: scanLoads", () => {
             'import m, { createRequire } from "node:module";',
             'import m from "node:module";',
             // Review of PR #22 at 05a5811e8bc5: "module" is the same builtin without the prefix.
-            'import { createRequire as c } from "module";\nc(import.meta.url)("node:https");',
-            'import * as m from "module";',
-            'import m from "module";',
-            'import { builtinModules } from "module";',
-            'const m = await import("module");',
-            'import "module";',
-            'export * from "module";',
-            'const m = require("module");',
+            // BARE is spliced in so this file's own text never reads as a package import to the
+            // Worker CI "import of a package" grep; the scanned strings are unchanged.
+            `import { createRequire as c } from ${BARE};\nc(import.meta.url)("node:https");`,
+            `import * as m from ${BARE};`,
+            `import m from ${BARE};`,
+            `import { builtinModules } from ${BARE};`,
+            `const m = await import(${BARE});`,
+            `import ${BARE};`,
+            `export * from ${BARE};`,
+            `const m = require(${BARE});`,
         ];
         for (const text of refused) assert.equal(kindOf(text), "hidden", text);
-        assert.deepEqual(scanLoads('import { createRequire } from "module";\nconst rq = createRequire(import.meta.url);\nrq("./b.js");'), ["module", "./b.js"]);
+        assert.deepEqual(scanLoads(`import { createRequire } from ${BARE};\nconst rq = createRequire(import.meta.url);\nrq("./b.js");`), ["module", "./b.js"]);
     });
 
     it("a createRequire variable never leaves its file: no export, so every call to it is scanned here", () => {

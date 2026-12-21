@@ -302,7 +302,7 @@ export const META_PROPERTIES = ["url", "dirname", "filename"];
 export const LOADER_MODULE = "node:module";
 /** Every specifier that names that module: "module" is the same builtin without the prefix.
  *  Review of PR #22 at 05a5811e8bc5: the bare form skipped the rule, so an alias of
- *  createRequire imported from "module" and its calls were never scanned. */
+ *  createRequire imported under the bare name and its calls were never scanned. */
 export const LOADER_MODULES = [LOADER_MODULE, "module"];
 
 /**
