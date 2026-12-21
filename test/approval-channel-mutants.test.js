@@ -86,6 +86,9 @@ const PIN_FAULTS = [
   ["a tampered contract byte", "v1/schema.json", CH, "each vendored contract file hashes to the PIN", '"title": "tiresias.enterprise.approval/v1"', '"title": "tiresias.enterprise.approval/v2"'],
   ["server_side.verified set to true", "PIN.json", GAPS, "PIN.json pins the contract", '"verified": false', '"verified": true'],
   ["source_commit is not an ancestor of HEAD", "PIN.json", GAPS, "PIN.source_commit is an ancestor of HEAD", pinned, "0123456789abcdef".repeat(2) + "01234567"],
+  // 170ceae is an ancestor of HEAD, but its schema.json predates the stricter error schema: only the
+  // `git show` byte comparison against source_commit can catch it.
+  ["source_commit is an ancestor that does not hold the vendored bytes", "PIN.json", GAPS, "PIN.source_commit is an ancestor of HEAD", pinned, "170ceaed0a4e15b2470e46c32023eccb547ddfc0"],
 ].map(([name, file, test, pattern, from, to, rehash]) => ({ name, file, test, pattern, from, to, rehash }));
 
 /** URL of a copy of the contract files after `fault` (or none). */
@@ -129,4 +132,63 @@ describe("T1.16a1: planted faults in the contract pin turn its tests red", () =>
       expect(r.status === 1 && r.fail >= 1, `${f.test} "${f.pattern}" did not fail: ${JSON.stringify(r)}`).toBe(true);
     }, 300_000);
   it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
+});
+
+// Review of PR #23 at 9ab87090b4c2: a checkout without history must FAIL the ancestry test, never skip
+// it, and fail because it has no history. Two such checkouts: a copy outside git, and a depth-1 clone
+// with no origin to fetch the rest from. Each planted fault in the test file must break that.
+const GAPS_SRC = readFileSync(new URL(GAPS, import.meta.url), "utf8");
+const EXPECT_SRC = readFileSync(new URL("expect.js", import.meta.url), "utf8");
+const ANCESTRY = "PIN.source_commit is an ancestor of HEAD", NO_HISTORY = "no history to check the pin against";
+
+/** A checkout root under `base` with no history to check the pin against: "copy" (no git) or "shallow". */
+function historyless(base, kind) {
+  const root = join(base, kind + "-" + Math.random().toString(16).slice(2));
+  if (kind === "shallow") {
+    // A depth-1 checkout with no origin, made without a transport: one commit whose parent history is
+    // cut off by .git/shallow, the same marker `git clone --depth 1` leaves.
+    const g = (...a) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8", timeout: 120_000 });
+    mkdirSync(root, { recursive: true });
+    for (const a of [["init", "--quiet"], ["commit", "--quiet", "--allow-empty", "--no-verify", "-m", "depth 1"]])
+      expect(g(...a).status, "git " + a[0]).toBe(0);
+    writeFileSync(join(root, ".git", "shallow"), g("rev-parse", "HEAD").stdout, "utf8");
+    expect(g("rev-parse", "--is-shallow-repository").stdout.trim()).toBe("true");
+  }
+  mkdirSync(join(root, "test"), { recursive: true });
+  return root;
+}
+
+/** Runs the ancestry test of `src` (the gaps test, maybe with a fault) in `root`; true when it failed for lack of history. */
+function failsForNoHistory(base, root, src) {
+  writeFileSync(join(root, "test", GAPS), src, "utf8");
+  writeFileSync(join(root, "test", "expect.js"), EXPECT_SRC, "utf8");
+  // The ceiling keeps git from finding a repository above the temp dir.
+  const env = { ...process.env, APPROVAL_CONTRACT_UNDER_TEST: contractCopy(base, null), GIT_CEILING_DIRECTORIES: base };
+  for (const k of ["NODE_TEST_CONTEXT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[k];
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=${ANCESTRY}`,
+    join(root, "test", GAPS)], { env, encoding: "utf8", timeout: 240_000 });
+  const fail = Number((r.stdout || "").match(/^# fail (\d+)$/m)?.[1] ?? NaN);
+  return r.status === 1 && fail >= 1 && (r.stdout || "").includes(NO_HISTORY);
+}
+
+const NO_HISTORY_FAULTS = [
+  ["a history-less checkout skips the test", "copy", "if (noHistory) throw new Error(noHistory);", "if (noHistory) return;"],
+  ["the no-history throw removed", "copy", "if (noHistory) throw new Error(noHistory);", ""],
+  ["a copy outside git is not detected", "copy", 'noHistory = "not a git checkout: no history to check the pin against";', "noHistory = false;"],
+  ["an unfetchable shallow clone is not detected", "shallow", "if (isShallow()) noHistory =", "if (false) noHistory ="],
+].map(([name, kind, from, to]) => ({ name, kind, from, to }));
+
+describe("T1.16a1: a checkout without history fails the pin ancestry test, never skips it", () => {
+  const base = mkdtempSync(join(tmpdir(), "approval-nohistory-"));
+  for (const kind of ["copy", "shallow"])
+    it(`the unmutated ancestry test fails in a ${kind} without history`, () => {
+      expect(failsForNoHistory(base, historyless(base, kind), GAPS_SRC), `${kind}: ${ANCESTRY} did not fail for lack of history`).toBe(true);
+    }, 300_000);
+  for (const f of NO_HISTORY_FAULTS)
+    it(`planted no-history fault: ${f.name}`, () => {
+      expect(GAPS_SRC.split(f.from).length - 1, `planted fault "${f.name}" must match once`).toBe(1);
+      const src = GAPS_SRC.replace(f.from, () => f.to);
+      expect(failsForNoHistory(base, historyless(base, f.kind), src), `"${f.name}" still failed for lack of history`).toBe(false);
+    }, 300_000);
+  it("clean up", () => { rmSync(base, { recursive: true, force: true }); });
 });
