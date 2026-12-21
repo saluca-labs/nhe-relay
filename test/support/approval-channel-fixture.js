@@ -27,6 +27,7 @@ function canon(v) {
  * acting_as is the employee the proposal was made for, so only that employee can redeem it.
  */
 export function channelSign(signingKey, { approval_id, decision, tool, entity_id, acting_as, ts }) {
+  if (!(signingKey?.length >= 32) || new Set(signingKey).size < 10) throw new Error("signing key too weak");
   const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts });
   const signature = createHmac("sha256", signingKey).update(msg, "utf8").digest("hex");
   return { contract: CONTRACT, approval_id, decision, tool, entity_id, acting_as, ts, signature };
@@ -49,7 +50,7 @@ export function approvalChannel(opts) {
     requests.push(body);
     if (mode === "non200")
       return Response.json({ contract: CONTRACT, error: "approval_disabled" }, { status: 503 });
-    if (init.headers?.authorization !== `Bearer ${opts.credential}`)
+    if (!opts.credential || init.headers?.authorization !== `Bearer ${opts.credential}`)
       return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: 403 });
     const errs = validate(APPROVAL_SCHEMA, { $ref: "#/$defs/proposal_request" }, body);
     if (errs.length) return Response.json({ contract: CONTRACT, error: "invalid_tool", detail: errs.join("; ") }, { status: 400 });

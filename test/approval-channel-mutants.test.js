@@ -13,21 +13,25 @@ import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
 const SUPPORT = new URL("./support/", import.meta.url);
+const CONTRACT = new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
 const SRC = readFileSync(new URL("approval-channel-fixture.js", SUPPORT), "utf8");
 const TEST_FILE = fileURLToPath(new URL("approval-channel.test.js", import.meta.url));
 
 const FAULTS = [
-  { name: "credential check removed", from: "if (init.headers?.authorization !== `Bearer ${opts.credential}`)", to: "if (false)" },
-  { name: "wrong credential answered 200", from: 'error: "invalid_credential" }, { status: 403 }', to: 'error: "invalid_credential" }, { status: 200 }' },
-  { name: "schema validation skipped", from: 'const errs = validate(APPROVAL_SCHEMA, { $ref: "#/$defs/proposal_request" }, body);', to: "const errs = [];" },
-  { name: "a repeated nonce gets a new approval id", from: "let approvalId = byNonce.get(body.proposal_nonce);", to: "let approvalId = undefined;" },
-  { name: "every proposal folded into one approval id", from: "let approvalId = byNonce.get(body.proposal_nonce);", to: "let approvalId = byNonce.values().next().value;" },
-  { name: "decide signs a tool without its arguments", from: "tool: p.tool, entity_id: p.entity_id", to: "tool: { name: p.tool.name }, entity_id: p.entity_id" },
-  { name: "decide signs for the entity, not the acting employee", from: "acting_as: p.acting_as, ts", to: "acting_as: p.entity_id, ts" },
-  { name: "decide accepts an unknown approval id", from: 'if (!p) throw new Error("no such proposal: " + approvalId);', to: 'if (!p) return channelSign(opts.signingKey, { approval_id: approvalId, decision, tool: { name: "x" }, entity_id: "x", acting_as: "x", ts });' },
-  { name: "signer leaves acting_as out of the signed input", from: 'const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts });', to: 'const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, ts });' },
-  { name: "non-200 mode records the proposal", from: 'if (mode === "non200")', to: 'if (mode === "non200" && requests.length > 1)' },
-];
+  ["credential check removed", "if (!opts.credential || init", "if (false && init"],
+  ["a channel with no credential accepts Bearer undefined", "!opts.credential || ", ""],
+  ["a short signing key signs", "signingKey?.length >= 32", "true"],
+  ["a signing key of few distinct characters signs", "new Set(signingKey).size < 10", "false"],
+  ["wrong credential answered 200", "{ status: 403 }", "{ status: 200 }"],
+  ["schema validation skipped", "if (errs.length)", "if (false)"],
+  ["a repeated nonce gets a new approval id", "byNonce.get(body.proposal_nonce)", "undefined"],
+  ["every proposal folded into one approval id", "byNonce.get(body.proposal_nonce)", "byNonce.values().next().value"],
+  ["decide signs a tool without its arguments", "tool: p.tool", "tool: { name: p.tool.name }"],
+  ["decide signs for the entity, not the acting employee", "p.acting_as", "p.entity_id"],
+  ["decide accepts an unknown approval id", "byId.get(approvalId);", "byId.get(approvalId) ?? proposals[0];"],
+  ["signer leaves acting_as out of the signed input", "acting_as, ts });\n  const", "ts });\n  const"],
+  ["non-200 mode records the proposal", 'mode === "non200"', 'mode === "non200" && requests.length > 1'],
+].map(([name, from, to]) => ({ name, from, to }));
 
 /** A copy of the fixture, with its relative imports made absolute, after `fault` (or none). */
 function copyWith(dir, fault) {
@@ -38,12 +42,12 @@ function copyWith(dir, fault) {
   }
   const rel = [['"./jschema.js"', JSON.stringify(new URL("jschema.js", SUPPORT).href)],
     ['new URL("../../contracts/tiresias-enterprise-approval/", import.meta.url)',
-      `new URL(${JSON.stringify(new URL("../contracts/tiresias-enterprise-approval/", import.meta.url).href)})`]];
+      `new URL(${JSON.stringify(CONTRACT.href)})`]];
   for (const [a, b] of rel) {
     expect(src.split(a).length - 1, `fixture import ${a}`).toBe(1);
     src = src.replace(a, () => b);
   }
-  const file = join(dir, (fault ? "mutant" : "control") + "-" + Math.random().toString(16).slice(2) + ".mjs");
+  const file = join(dir, Math.random().toString(16).slice(2) + ".mjs");
   writeFileSync(file, src, "utf8");
   return pathToFileURL(file).href;
 }
@@ -65,13 +69,12 @@ describe("T1.16a1: planted faults in the approval channel fixture turn its tests
   }, 90_000);
   for (const f of FAULTS)
     it(`planted fault: ${f.name}`, () => {
-      expect(fixtureRun(copyWith(dir, f)), `approval-channel.test.js did not fail with "${f.name}"`).toBe(1);
+      expect(fixtureRun(copyWith(dir, f))).toBe(1);
     }, 90_000);
   it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
 });
 
 // Faults in the pin (review at 6b3159662164). "rehash" (last field) re-pins the sha256.
-const CONTRACT = new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
 const FILES = ["PIN.json", "v1/schema.json", "v1/golden.json"];
 const CH = "approval-channel.test.js", GAPS = "approval-review-gaps.test.js", MSG = "every signed case pins its signing input";
 const GOLD = "v1/golden.json", R = String.raw, ANC = "PIN.source_commit is an ancestor of HEAD";
@@ -95,7 +98,7 @@ function contractCopy(dir, fault) {
   mkdirSync(join(out, "v1"), { recursive: true });
   const text = Object.fromEntries(FILES.map(f => [f, readFileSync(new URL(f, CONTRACT), "utf8")]));
   if (fault) {
-    expect(text[fault.file].split(fault.from).length - 1, `planted fault "${fault.name}" must match once`).toBe(1);
+    expect(text[fault.file].split(fault.from).length - 1, fault.name).toBe(1);
     text[fault.file] = text[fault.file].replace(fault.from, () => fault.to);
     if (fault.rehash) {
       const pin = JSON.parse(text["PIN.json"]);
@@ -119,16 +122,17 @@ describe("T1.16a1: planted faults in the contract pin turn its tests red", () =>
   for (const f of PIN_FAULTS)
     it(`planted pin fault: ${f.name}`, () => {
       const r = runPin(f.test, f.pattern, contractCopy(dir, f));
-      expect(r.status === 1 && r.fail >= 1, `${f.test} "${f.pattern}" did not fail`).toBe(true);
+      expect(r.status === 1 && r.fail >= 1, r.out).toBe(true);
     }, 300_000);
   it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
 });
 
 // Review at 9ab87090b4c2: with no history the ancestry test must FAIL for that reason, never skip.
 const GAPS_SRC = readFileSync(new URL(GAPS, import.meta.url), "utf8");
+const THROW = "if (noHistory) throw new Error(noHistory);";
 const NH_FAULTS = [
-  ["a history-less checkout skips the test", "copy", "if (noHistory) throw new Error(noHistory);", "if (noHistory) return;"],
-  ["the no-history throw removed", "copy", "if (noHistory) throw new Error(noHistory);", ""],
+  ["a history-less checkout skips the test", "copy", THROW, "if (noHistory) return;"],
+  ["the no-history throw removed", "copy", THROW, ""],
   ["a copy outside git is not detected", "copy", 'noHistory = "not', 'noHistory = false && "not'],
   ["a shallow checkout is not detected", "shallow", "if (isShallow()) noHistory =", "if (false) noHistory ="],
 ];
