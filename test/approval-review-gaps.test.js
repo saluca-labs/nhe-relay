@@ -11,7 +11,10 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { it as nodeIt } from "node:test";
 
-const DIR = new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
+// A copy with one planted pin fault when approval-channel-mutants.test.js runs this file.
+const DIR = process.env.APPROVAL_CONTRACT_UNDER_TEST
+  ? new URL(process.env.APPROVAL_CONTRACT_UNDER_TEST)
+  : new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
 const PIN = JSON.parse(readFileSync(new URL("PIN.json", DIR)));
 
 describe("T1.16a: the approval contract pin", () => {
@@ -28,11 +31,7 @@ describe("T1.16a: the approval contract pin", () => {
   });
 });
 
-// The pin must name a commit that stays reachable from main: an ancestor of HEAD that holds the
-// vendored files byte for byte. A commit only on an unmerged branch (PR 12's b1c396f) fails here.
-// Needs the git history. A shallow clone (the shared merge gate checks out with depth 1) first
-// fetches the full history from origin; a copy where that cannot be done (no .git, no network,
-// or the fetch leaves it shallow) fails with the reason.
+// A commit only on an unmerged branch (PR 12's b1c396f) fails the test below.
 const ROOT = new URL("..", import.meta.url);
 const git = (...a) => execFileSync("git", a, { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"], timeout: 180_000 });
 const isShallow = () => git("rev-parse", "--is-shallow-repository").toString().trim() !== "false";

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// T1.16a1 planted faults (review of PR #23 at 170ceaed0a4e): the approval channel fixture is the
-// contract's reference implementation and lives under test/, so the runner's own mutation check
-// has no non-test code to plant faults in. This file plants them itself: for each fault below it
-// writes a copy of the fixture with that one fault, runs test/approval-channel.test.js against
-// the copy (APPROVAL_FIXTURE_UNDER_TEST) and requires it to FAIL. An unmutated copy made the same
-// way must PASS first, so a copy that is broken by the copying itself kills nothing.
+// T1.16a1 planted faults (review of PR #23 at 170ceaed0a4e). The fixture lives under test/, so the
+// runner's mutation check has nothing to mutate; this file plants faults itself. For each, a copy of
+// the fixture with that fault (APPROVAL_FIXTURE_UNDER_TEST) must make approval-channel.test.js FAIL,
+// after an unmutated copy PASSES.
 
 import { describe, it, expect } from "./expect.js";
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,5 +68,65 @@ describe("T1.16a1: planted faults in the approval channel fixture turn its tests
       // 1 is node --test's "a test failed"; a timeout or a run that could not start is not a kill.
       expect(runAgainst(copyWith(dir, f)), `approval-channel.test.js did not fail with "${f.name}"`).toBe(1);
     }, 90_000);
+  it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
+});
+
+// Review of PR #23 at 6b3159662164: faults in the pin. The named test must PASS on a clean copy of
+// the contract files and FAIL on a copy with the fault. "rehash" (last field) re-pins the sha256.
+const CONTRACT = new URL("../contracts/tiresias-enterprise-approval/", import.meta.url);
+const FILES = ["PIN.json", "v1/schema.json", "v1/golden.json"];
+const CH = "approval-channel.test.js", GAPS = "approval-review-gaps.test.js", MSG = "every signed case pins its signing input";
+const GOLD = "v1/golden.json", R = String.raw;
+const pinned = JSON.parse(readFileSync(new URL("PIN.json", CONTRACT))).source_commit;
+const PIN_FAULTS = [
+  ["a signed_message names another employee", GOLD, CH, MSG, R`"signed_message": "{\"acting_as\":\"agent-008\"`, R`"signed_message": "{\"acting_as\":\"agent-007\"`, true],
+  ["a signed_message carries the wrong decision", GOLD, CH, MSG, R`\"decision\":\"deny\"`, R`\"decision\":\"approve\"`, true],
+  ["a signed_message is not canonical", GOLD, CH, MSG, R`{\"arguments\":{\"query\":\"different\"},\"name\":\"soul.memory_search\"}`,
+    R`{\"name\":\"soul.memory_search\",\"arguments\":{\"query\":\"different\"}}`, true],
+  ["a tampered contract byte", "v1/schema.json", CH, "each vendored contract file hashes to the PIN", '"title": "tiresias.enterprise.approval/v1"', '"title": "tiresias.enterprise.approval/v2"'],
+  ["server_side.verified set to true", "PIN.json", GAPS, "PIN.json pins the contract", '"verified": false', '"verified": true'],
+  ["source_commit is not an ancestor of HEAD", "PIN.json", GAPS, "PIN.source_commit is an ancestor of HEAD", pinned, "0123456789abcdef".repeat(2) + "01234567"],
+].map(([name, file, test, pattern, from, to, rehash]) => ({ name, file, test, pattern, from, to, rehash }));
+
+/** URL of a copy of the contract files after `fault` (or none). */
+function contractCopy(dir, fault) {
+  const out = join(dir, "contract-" + Math.random().toString(16).slice(2));
+  mkdirSync(join(out, "v1"), { recursive: true });
+  const text = Object.fromEntries(FILES.map(f => [f, readFileSync(new URL(f, CONTRACT), "utf8")]));
+  if (fault) {
+    expect(text[fault.file].split(fault.from).length - 1, `planted fault "${fault.name}" must match once`).toBe(1);
+    text[fault.file] = text[fault.file].replace(fault.from, () => fault.to);
+    if (fault.rehash) {
+      const pin = JSON.parse(text["PIN.json"]);
+      pin.files[fault.file].sha256 = createHash("sha256").update(text[fault.file], "utf8").digest("hex");
+      text["PIN.json"] = JSON.stringify(pin, null, 2);
+    }
+  }
+  for (const f of FILES) writeFileSync(join(out, f), text[f], "utf8");
+  return pathToFileURL(out).href + "/";
+}
+
+/** Runs the tests matching `pattern` in `file` against the copy. */
+function runPin(file, pattern, url) {
+  const env = { ...process.env, APPROVAL_CONTRACT_UNDER_TEST: url };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=${pattern}`,
+    fileURLToPath(new URL(file, import.meta.url))], { env, encoding: "utf8", timeout: 240_000 });
+  const n = k => Number((r.stdout || "").match(new RegExp(`^# ${k} (\\d+)$`, "m"))?.[1] ?? NaN);
+  return { status: r.status, pass: n("pass"), fail: n("fail") };
+}
+
+describe("T1.16a1: planted faults in the contract pin turn its tests red", () => {
+  const dir = mkdtempSync(join(tmpdir(), "approval-pin-mutants-"));
+  for (const { test, pattern } of new Map(PIN_FAULTS.map(f => [f.pattern, f])).values())
+    it(`an unmutated copy passes: ${test} "${pattern}"`, () => {
+      const r = runPin(test, pattern, contractCopy(dir, null));
+      expect(r.status === 0 && r.fail === 0 && r.pass >= 1, JSON.stringify(r)).toBe(true);
+    }, 300_000);
+  for (const f of PIN_FAULTS)
+    it(`planted pin fault: ${f.name}`, () => {
+      const r = runPin(f.test, f.pattern, contractCopy(dir, f));
+      expect(r.status === 1 && r.fail >= 1, `${f.test} "${f.pattern}" did not fail: ${JSON.stringify(r)}`).toBe(true);
+    }, 300_000);
   it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
 });
