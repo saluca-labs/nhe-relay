@@ -148,6 +148,9 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
     await isError(await post(ch, { ...body(2), proposal_nonce: "short" }), 400, "invalid_tool");
     const noTool = body(3); delete noTool.tool;
     await isError(await post(ch, noTool), 400, "invalid_tool");
+    const noActor = body(4); delete noActor.acting_as;
+    expect(validate(SCHEMA, { $ref: "#/$defs/proposal_request" }, noActor).length > 0).toBe(true);
+    await isError(await post(ch, noActor), 400, "invalid_tool");
     expect(ch.proposals.length).toBe(0);
   });
 

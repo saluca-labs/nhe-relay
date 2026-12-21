@@ -82,6 +82,7 @@ const PIN_FAULTS = [
   ["a signed_message is not canonical", GOLD, CH, MSG, R`{\"arguments\":{\"query\":\"different\"},\"name\":\"soul.memory_search\"}`,
     R`{\"name\":\"soul.memory_search\",\"arguments\":{\"query\":\"different\"}}`, true],
   ["a tampered contract byte", "v1/schema.json", CH, "each vendored contract file hashes to the PIN", '"title": "tiresias.enterprise.approval/v1"', '"title": "tiresias.enterprise.approval/v2"'],
+  ["a proposal may omit acting_as", "v1/schema.json", CH, "a proposal that breaks the schema", '"agent",\n        "acting_as",', '"agent",', true],
   ["server_side.verified set to true", "PIN.json", GAPS, "PIN.json pins the contract", '"verified": false', '"verified": true'],
   ["source_commit is not an ancestor of HEAD", "PIN.json", GAPS, ANC, pinned, "0123456789abcdef".repeat(2) + "01234567"],
   // 170ceae is an ancestor with an older schema.json: only the `git show` byte check catches it.
