@@ -148,6 +148,11 @@ const MUTANTS = [
   { name: "installer I130: await or yield declared as a name accepted", file: "tools/module-loads.mjs", from: "NAME_BEFORE.has(prev.v)) return true;", to: "NAME_BEFORE.has(prev.v)) return false;" },
   { name: "installer I131: a generator named await or yield accepted", file: "tools/module-loads.mjs", from: 'if (prev?.v === "*" && T[k - 2]?.t === "id" && T[k - 2].v === "function") return true;', to: "" },
   { name: "installer I132: await as a property name refused", file: "tools/module-loads.mjs", from: "!isProperty(k - 1) && usedAsName(k)", to: "usedAsName(k)" },
+  // The audit of 2026-12-22: an and/or swapped in the tokenizer was not noticed in these four places.
+  { name: "installer I133: a digit or an escape right after a number accepted", file: "tools/module-loads.mjs", from: 'DIGIT.test(after) || after === "\\\\"', to: 'DIGIT.test(after) && after === "\\\\"' },
+  { name: "installer I134: a line end escaped in a regular expression accepted", file: "tools/module-loads.mjs", from: 'j++;\n                    if (j >= n || LINE_END.test(text[j]))', to: 'j++;\n                    if (j >= n && LINE_END.test(text[j]))' },
+  { name: "installer I135: the character after an escaped carriage return skipped", file: "tools/module-loads.mjs", from: 'text[j + 1] === "\\r" && text[j + 2] === "\\n"', to: 'text[j + 1] === "\\r" || text[j + 2] === "\\n"' },
+  { name: "installer I136: an escaped U+2028 or U+2029 kept in a string's value", file: "tools/module-loads.mjs", from: 'e === "\\u2028" || e === "\\u2029"', to: 'e === "\\u2028" && e === "\\u2029"' },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },

@@ -51,6 +51,13 @@ describe("module-loads: tokenize", () => {
         assert.deepEqual(kinds("a /= b"), ["id:a", "punct:/=", "id:b"]);
     });
 
+    it("reads a string with a line continuation, for each line end", () => {
+        for (const end of ["\n", "\r", "\r\n"]) {
+            assert.deepEqual(kinds(`'a\\${end}b';`), [`str:'a\\${end}b'`, "punct:;"]);
+            assert.deepEqual(kinds(`'\\${end}';`), [`str:'\\${end}'`, "punct:;"]);
+        }
+    });
+
     it("refuses what it cannot read, as unclassified, naming the line", () => {
         const cases = [
             ['const a = "x', /unterminated string at line 1/],
@@ -58,8 +65,10 @@ describe("module-loads: tokenize", () => {
             ["const a = `x ${1} y", /unterminated template literal at line 1/],
             ["const a = `x ${1", /an unclosed "\$\{" at line 1/],
             ["/* x", /unterminated comment at line 1/],
+            ["/*/ a", /unterminated comment at line 1/],
             ["a = /x", /unterminated regular expression at line 1/],
             ["a = /x\\", /unterminated regular expression at line 1/],
+            ["a = /x\\\ny/", /unterminated regular expression at line 1/],
             ["a\\u0062 = 1", /an identifier written with an escape at line 1/],
             ["\\u0061 = 1", /an identifier written with an escape at line 1/],
             ["a = 1 @ 2", /a character that is not JavaScript \(U\+0040\) at line 1/],
@@ -68,6 +77,8 @@ describe("module-loads: tokenize", () => {
             ["a = [1)", /an unbalanced "\)" at line 1/],
             ["a = 1}", /an unbalanced "\}" at line 1/],
             ["a = 3in", /a number the build cannot read at line 1/],
+            ["a = 0b12", /a number the build cannot read at line 1/],
+            ["a = 3\\u0061", /a number the build cannot read at line 1/],
             ["a++ / 2", /a slash after "\+\+" \(division or regular expression: not decided\) at line 1/],
             ["{} /x/", /a slash after "\}"/],
             ["let /x/", /a slash after "let"/],
@@ -167,8 +178,19 @@ describe("module-loads: tokenize", () => {
 
     it("accepts await and yield as operators and as property names", () => {
         for (const text of ["await f()", "await (a)", "await [a]", "await import('./x.js')", "await new A()", "await this.a", "await `a`", "await 'a'", "await 1", "await { a }", "a * await (b)", "!await a", "await !a",
-            "yield a", "yield* a", "yield { a }", "await await a", "o.await", "o?.await = 1", "o.await(a)", "o.#await", "o.yield;", "for await (const a of b) c;"]) {
+            "yield a", "yield* a", "yield { a }", "await await a", "o.await", "o?.await = 1", "o.await(a)", "o.#await", "#await in o", "o.as\nawait f()", "o.yield;", "for await (const a of b) c;"]) {
             assert.doesNotThrow(() => tokenize(text), text);
+        }
+    });
+
+    // The audit of 2026-12-22 asked for a sign after await. The tokens are the same whether the word
+    // is an operator or a name, so each of these signs is accepted; every other sign is refused.
+    it("accepts await and yield before each sign that can open an operand, and no other sign", () => {
+        for (const word of ["await", "yield"]) {
+            for (const sign of ["+", "-", "!", "~"]) assert.deepEqual(kinds(`${word} ${sign} a`), [`id:${word}`, `punct:${sign}`, "id:a"]);
+            for (const [open, close] of ["()", "[]", "{}"]) assert.deepEqual(kinds(`${word} ${open}a${close}`), [`id:${word}`, `punct:${open}`, "id:a", `punct:${close}`]);
+            assert.deepEqual(kinds(`${word} +`), [`id:${word}`, "punct:+"]);
+            for (const sign of ["%", "&&", "||", "??", "==", "===", "<", ">", "&", "|", "^", "**", "+=", "?", ":"]) refuses(`${word} ${sign} a`, new RegExp(`"${word}" used as a name`));
         }
     });
 
@@ -185,7 +207,9 @@ describe("module-loads: cook", () => {
         assert.equal(cook("req\\x75ire"), "require");
         assert.equal(cook("\\u0072equire"), "require");
         assert.equal(cook("\\u{72}equire"), "require");
+        assert.equal(cook("\\u{10ffff}"), "\u{10ffff}");
         assert.equal(cook("a\\\nb\\\r\nc"), "abc");
+        assert.equal(cook("a\\\u2028b\\\u2029c"), "abc");
         assert.equal(cook("\\n\\t\\\\\\'\\q\\0"), "\n\t\\'q\0");
         for (const bad of ["\\x7", "\\xzz", "\\u12", "\\u{}", "\\u{110000}", "\\u{12", "\\1", "\\08", "\\"]) assert.equal(cook(bad), null, bad);
     });
