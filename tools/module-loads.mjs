@@ -43,9 +43,11 @@
 // Cannot tell is never a pass: a file the tokenizer cannot fully read (an unterminated string,
 // template, comment or regular expression, an identifier written with an escape, a character
 // that is not JavaScript, an unbalanced bracket, a slash it cannot decide between division and
-// a regular expression, a loader word inside a regular expression literal, an HTML-like comment)
-// is refused whole. The file may run as CommonJS, so what only CommonJS allows counts as well:
-// await and yield as plain names, and the comments <!-- and -->.
+// a regular expression, a loader word inside a regular expression literal) is refused whole. So
+// is a form that is read differently by a module, by CommonJS or by a reader of the text: a
+// leading byte-order mark, a hashbang line, <!-- or --> (comments in CommonJS), U+2028 or U+2029
+// outside a string (they end a line), await or yield used as a name, and a slash first on its
+// line after a value (the statement may have ended without a semicolon).
 //
 // Limits, stated so nobody reads more into it: this is not a JavaScript parser and not a
 // sandbox. It does not prove the file is valid JavaScript. A loader reached without naming it
@@ -71,6 +73,7 @@ const ID_START = /[\p{ID_Start}$_]/u;
 const ID_PART = /[\p{ID_Continue}$\u200c\u200d]/u;
 const SPACE = /[\s\ufeff]/u;
 const LINE_END = /[\n\r\u2028\u2029]/;
+const SEPARATOR = /[\u2028\u2029]/;
 const DIGIT = /[0-9]/;
 const NUMBER = /(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d[\d_]*)?)n?/y;
 // Longest first, so ">>>=" is never read as ">" ">" ">=". The slash is handled on its own.
@@ -91,6 +94,16 @@ const UNDECIDED_BEFORE_SLASH = new Set([
     "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set", "await", "yield",
     "implements", "interface", "package", "private", "protected", "public",
 ]);
+// await and yield are read as operators only. These words and signs, next to one, show a plain
+// name (or a yield without an operand, which looks the same): the file is refused. A use that
+// reads the same both ways (await (x), await [x], await + x, yield * x) gives the same tokens
+// either way, so it is accepted; a slash after either word is always refused.
+const NAME_BEFORE = new Set(["function", "class", "extends", "new", "import", "as", "let", "const", "var"]);
+const NO_OPERAND = new Set([
+    "in", "instanceof", "of", "as", "if", "for", "while", "do", "return", "var", "const", "switch", "throw", "try", "break",
+    "continue", "debugger", "with", "else", "case", "default", "catch", "finally", "enum", "export", "extends",
+]);
+const OPERAND_SIGNS = new Set(["(", "[", "{", "+", "-", "!", "~"]);
 const CONTROL_HEADS = new Set(["if", "while", "for", "with"]);
 
 /**
@@ -115,13 +128,28 @@ export function tokenize(text) {
         return prev === undefined || LINE_END.test(text.slice(prev.pos + prev.v.length, i));
     };
 
+    const separator = (p) => cannot(p, `a line separator (U+${text.charCodeAt(p).toString(16)}) outside a string`);
+
+    /** True when the await or yield at T[k] is not plainly an operator with an operand. */
+    const usedAsName = (k) => {
+        const prev = T[k - 1];
+        if (prev?.t === "id" && !isProperty(k - 2) && NAME_BEFORE.has(prev.v)) return true;
+        if (prev?.v === "*" && T[k - 2]?.t === "id" && T[k - 2].v === "function") return true;
+        const next = T[k + 1];
+        if (next === undefined) return true;
+        if (next.t === "id") return NO_OPERAND.has(next.v);
+        if (next.t !== "punct") return false;
+        return !OPERAND_SIGNS.has(next.v) && !(T[k].v === "yield" && next.v === "*");
+    };
+
     /** One chunk of a template literal, from start (a backtick or the closing brace of a
      *  substitution) up to the closing backtick or the next substitution. */
     const template = (start) => {
         for (let j = i; ; j++) {
             if (j >= n) cannot(start, "unterminated template literal");
             const c = text[j];
-            if (c === "\\") j++;
+            if (SEPARATOR.test(c)) separator(j);
+            if (c === "\\" && !SEPARATOR.test(text[j + 1] ?? "")) j++;
             else if (c === "`") {
                 T.push({ t: "tpl", v: text.slice(start, j + 1), pos: start, open: false });
                 i = j + 1;
@@ -154,9 +182,12 @@ export function tokenize(text) {
         return "regex";
     };
 
-    if (text.startsWith("#!")) while (i < n && !LINE_END.test(text[i])) i++;
+    // Node drops the mark and then reads a hashbang line; a check at position 0 would miss that line.
+    if (text.startsWith("\ufeff")) cannot(0, "a byte-order mark");
+    if (text.startsWith("#!")) cannot(0, "a hashbang line");
     while (i < n) {
         const c = text[i];
+        if (SEPARATOR.test(c)) separator(i);
         if (SPACE.test(c)) {
             i++;
         } else if (c === "/" && text[i + 1] === "/") {
@@ -164,6 +195,8 @@ export function tokenize(text) {
         } else if (c === "/" && text[i + 1] === "*") {
             const end = text.indexOf("*/", i + 2);
             if (end < 0) cannot(i, "unterminated comment");
+            const sep = text.slice(i, end).search(SEPARATOR);
+            if (sep >= 0) separator(i + sep);
             i = end + 2;
         } else if (c === "/") {
             if (slash() === "div") {
@@ -233,7 +266,8 @@ export function tokenize(text) {
         } else if (text.startsWith("<!--", i)) {
             // CommonJS code reads the rest of the line as a comment; a module does not.
             cannot(i, "an HTML-like comment (<!--)");
-        } else if (text.startsWith("-->", i) && firstOnLine()) {
+        } else if (text.startsWith("-->", i)) {
+            // A comment only at the start of a line, but refused everywhere: write a-- > b.
             cannot(i, "an HTML-like comment (-->)");
         } else {
             let v = PUNCTUATORS.find((p) => text.startsWith(p, i));
@@ -262,6 +296,9 @@ export function tokenize(text) {
             T.push(tok);
             i += v.length;
         }
+    }
+    for (const [k, tok] of T.entries()) {
+        if (tok.t === "id" && (tok.v === "await" || tok.v === "yield") && !isProperty(k - 1) && usedAsName(k)) cannot(tok.pos, `"${tok.v}" used as a name (or without an operand)`);
     }
     if (stack.length) cannot(stack[stack.length - 1].pos, `an unclosed "${stack[stack.length - 1].ch}"`);
     return T;

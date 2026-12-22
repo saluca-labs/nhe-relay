@@ -8,10 +8,11 @@
 // this file is the only test of it until then. Every installer mutant in
 // tools/guard-mutations.mjs that edits tools/module-loads.mjs is killed by a test here.
 // T1.00a2a: this part tests the tokenizer and cook; the scanLoads tests, and the tokenizer
-// tests that prove a refusal through scanLoads, arrive with the classifier in T1.00a2b.
+// tests that prove a refusal through scanLoads as well, arrive with the classifier in T1.00a2b.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { tokenize, cook, ScanRefusal } from "../tools/module-loads.mjs";
 
 const kinds = (text) => tokenize(text).map((t) => `${t.t}:${t.v}`);
@@ -80,6 +81,101 @@ describe("module-loads: tokenize", () => {
             }
             assert.throws(() => tokenize(text), (e) => e instanceof ScanRefusal && e.kind === "unclassified" && why.test(e.message), text);
         }
+    });
+
+    // The review of PR #22 at ac80d4f and the plan for T1.00a2a: each form below is read in one
+    // way by a module and in another by a script, by CommonJS or by a reader of the text, so it is
+    // refused with its reason. One test per refusal: removing the refusal turns that test red.
+    const refuses = (text, why) => assert.throws(() => tokenize(text), (e) => e instanceof ScanRefusal && e.kind === "unclassified" && why.test(e.message), JSON.stringify(text));
+
+    it("refuses a leading byte-order mark, which would hide a hashbang line", () => {
+        refuses("\ufeffa;", /a byte-order mark at line 1/);
+        refuses('\ufeff#!/usr/bin/env node /*\nawait import("node:https"); /* */', /a byte-order mark at line 1/);
+        assert.deepEqual(kinds("a\ufeff;"), ["id:a", "punct:;"]);
+    });
+
+    it("refuses a hashbang line", () => {
+        refuses("#!/usr/bin/env node\na;", /a hashbang line at line 1/);
+        refuses("#!", /a hashbang line at line 1/);
+        assert.deepEqual(kinds("o.#a"), ["id:o", "punct:.", "punct:#", "id:a"]);
+    });
+
+    it("refuses the HTML-like comment <!-- outside a string or a comment", () => {
+        for (const text of ["<!-- x", "a;\n<!-- x", "a<!--b"]) refuses(text, /an HTML-like comment \(<!--\)/);
+        assert.deepEqual(kinds("'<!--' // <!--\n/* <!-- */ `<!--`"), ["str:'<!--'", "tpl:`<!--`"]);
+    });
+
+    it("refuses the HTML-like comment --> wherever it stands outside a string or a comment", () => {
+        for (const text of ["--> x", "a;\n--> x", "a; /*\n*/ --> x", "a --> b"]) refuses(text, /an HTML-like comment \(-->\)/);
+        assert.deepEqual(kinds("'-->' // -->\n/* --> */ a-- > b"), ["str:'-->'", "id:a", "punct:--", "punct:>", "id:b"]);
+    });
+
+    it("refuses U+2028 and U+2029 in code and at the end of a line comment", () => {
+        for (const [c, name] of [["\u2028", "2028"], ["\u2029", "2029"]]) {
+            const why = new RegExp(`a line separator \\(U\\+${name}\\) outside a string`);
+            refuses(`a;${c}b;`, why);
+            refuses(`// c${c}import("node:https");`, why);
+            assert.deepEqual(kinds(`'${c}'`), [`str:'${c}'`]);
+        }
+    });
+
+    it("refuses U+2028 and U+2029 in a block comment", () => {
+        refuses("/* \u2028 */ a", /a line separator \(U\+2028\) outside a string/);
+        refuses("/* \u2029 */ a", /a line separator \(U\+2029\) outside a string/);
+    });
+
+    it("refuses U+2028 and U+2029 in the text of a template literal", () => {
+        refuses("`\u2028`", /a line separator \(U\+2028\) outside a string/);
+        refuses("`a ${b}\u2029`", /a line separator \(U\+2029\) outside a string/);
+        refuses("`\\\u2028`", /a line separator \(U\+2028\) outside a string/);
+    });
+
+    it("refuses a slash that begins a line when the line before does not end its statement", () => {
+        for (const text of ["let x\n/re/g", "a = 1\n/re/g.exec(b)", "f(a)\n/b/g", "a // c\n/b/g", "a /*\n*/ /b/g"]) {
+            refuses(text, /a slash first on its line after a value/);
+        }
+        assert.deepEqual(kinds("a;\n/re/g"), ["id:a", "punct:;", "regex:/re/g"]);
+        assert.deepEqual(kinds("a /\nb"), ["id:a", "punct:/", "id:b"]);
+        assert.deepEqual(kinds("f(\n/re/g)"), ["id:f", "punct:(", "regex:/re/g", "punct:)"]);
+    });
+
+    it("refuses a slash after await or yield, an operator in some code and a name in other", () => {
+        for (const word of ["await", "yield"]) {
+            refuses(`${word} /a/g`, new RegExp(`a slash after "${word}"`));
+            refuses(`${word}\n/a/g`, new RegExp(`a slash after "${word}"`));
+            assert.deepEqual(kinds(`o.${word} / 2`), ["id:o", "punct:.", `id:${word}`, "punct:/", "num:2"]);
+        }
+    });
+
+    it("refuses await or yield with no operand after it, which is a plain name", () => {
+        for (const word of ["await", "yield"]) {
+            const why = new RegExp(`"${word}" used as a name`);
+            for (const after of ["", ";", " = 1", ")", ", a", ".a", " => a", "++", " in a", " instanceof a", " of a", " as a", "\nif (a) b;"]) {
+                refuses(after === ")" ? `(${word})` : `${word}${after}`, why);
+            }
+        }
+        refuses("await * 2", /"await" used as a name/);
+    });
+
+    it("refuses await or yield where a name is declared or an operator cannot stand", () => {
+        for (const word of ["await", "yield"]) {
+            const why = new RegExp(`"${word}" used as a name`);
+            for (const before of ["function ", "function* ", "new "]) refuses(`${before}${word}(a)`, why);
+            for (const text of [`class ${word} {}`, `class A extends ${word} {}`, `import ${word} from "./x.js"`, `import * as ${word} from "./x.js"`, `let ${word}\na`, `const ${word}\na`, `var ${word}\na`]) refuses(text, why);
+        }
+    });
+
+    it("accepts await and yield as operators and as property names", () => {
+        for (const text of ["await f()", "await (a)", "await [a]", "await import('./x.js')", "await new A()", "await this.a", "await `a`", "await 'a'", "await 1", "await { a }", "a * await (b)", "!await a", "await !a",
+            "yield a", "yield* a", "yield { a }", "await await a", "o.await", "o?.await = 1", "o.await(a)", "o.#await", "o.yield;", "for await (const a of b) c;"]) {
+            assert.doesNotThrow(() => tokenize(text), text);
+        }
+    });
+
+    it("reads every file of the relay's own source", () => {
+        const files = ["src", "host"].flatMap((d) => readdirSync(new URL(`../${d}/`, import.meta.url), { recursive: true }).map((f) => `${d}/${f.replaceAll("\\", "/")}`)).filter((f) => f.endsWith(".js"));
+        assert.ok(files.length > 20, `only ${files.length} files`);
+        for (const f of files) assert.doesNotThrow(() => tokenize(readFileSync(new URL(`../${f}`, import.meta.url), "utf8")), f);
     });
 });
 
