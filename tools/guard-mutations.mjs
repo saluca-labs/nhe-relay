@@ -111,6 +111,23 @@ const MUTANTS = [
   { name: "healthz probe alias removed", file: "src/index.js", from: 'if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {', to: 'if (url.pathname === "/health" && request.method === "GET") {' },
   { name: "Dockerfile binds 127.0.0.1 in the container", file: "Dockerfile", from: "ENV HOST=0.0.0.0", to: "ENV HOST=127.0.0.1" },
   { name: "Dockerfile CMD does not start host/server.js", file: "Dockerfile", from: 'CMD ["node", "host/server.js"]', to: 'CMD ["node", "src/index.js"]' },
+  // T1.00a2a: the token scan's tokenizer (tools/module-loads.mjs). I61 and I70-I76 once guarded
+  // the text scan that the review of PR #18 at aee4736f98db found signing a bare package import;
+  // each mutant below removes one refusal or decision of the tokenizer and is killed by a test in
+  // test/module-loads.test.js. The classifier's mutants arrive with it in T1.00a2b.
+  { name: "installer I61: block comments not skipped by the scan", file: "tools/module-loads.mjs", from: '} else if (c === "/" && text[i + 1] === "*") {', to: "} else if (false) {" },
+  { name: "installer I70: a name written with an escape skipped, not refused", file: "tools/module-loads.mjs", from: 'cannot(i, "an identifier written with an escape");', to: "i++;" },
+  { name: "installer I71: a loader word inside a regular expression literal accepted", file: "tools/module-loads.mjs", from: 'if (/import|require/i.test(v)) cannot(i, "a loader word inside a regular expression literal");', to: "" },
+  { name: "installer I72: a slash after } or ++ guessed, not refused", file: "tools/module-loads.mjs", from: 'if (prev.v === "}" || prev.v === "++" || prev.v === "--") cannot(', to: "if (false) cannot(" },
+  { name: "installer I73: a slash after a keyword guessed, not refused", file: "tools/module-loads.mjs", from: "if (UNDECIDED_BEFORE_SLASH.has(prev.v)) cannot(", to: "if (false) cannot(" },
+  { name: "installer I74: a slash after a property name read as a regular expression", file: "tools/module-loads.mjs", from: 'if (isProperty(T.length - 2)) return "div";', to: "" },
+  { name: "installer I75: a slash after a control statement read as a division", file: "tools/module-loads.mjs", from: 'if (prev.v === ")") return prev.ctl ? "regex" : "div";', to: 'if (prev.v === ")") return "div";' },
+  { name: "installer I76: code inside a template substitution not read", file: "tools/module-loads.mjs", from: '} else if (c === "$" && text[j + 1] === "{") {', to: "} else if (false) {" },
+  { name: "installer I83: an unclosed bracket accepted", file: "tools/module-loads.mjs", from: "if (stack.length) cannot(", to: "if (false) cannot(" },
+  { name: "installer I84: a mismatched closing bracket accepted", file: "tools/module-loads.mjs", from: 'if (open.ch !== { ")": "(", "]": "[", "}": "{" }[v]) cannot(', to: "if (false) cannot(" },
+  { name: "installer I87: a character that is not JavaScript skipped, not refused", file: "tools/module-loads.mjs", from: "if (v === undefined) cannot(i, ", to: "if (v === undefined && ++i) continue;\n            if (false) cannot(i, " },
+  { name: "installer I101: a for await head first in the file not read as a control head", file: "tools/module-loads.mjs", from: 'k >= 1 && T[k - 1].t === "id"', to: 'k > 1 && T[k - 1].t === "id"' },
+  { name: "installer I102: the parenthesis after for await read as a call", file: "tools/module-loads.mjs", from: "|| forAwait });", to: " });" },
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },
@@ -394,7 +411,7 @@ export const SLOW_TESTS = ["test/installer.test.js", "test/workspace-driver.test
 export const FIRST_TESTS = {
   "tools/verify-installer.mjs": ["test/installer.test.js"],
   "tools/build-installer.mjs": ["test/installer-imports.test.js", "test/installer.test.js"],
-  "tools/module-loads.mjs": ["test/module-loads.test.js", "test/installer-imports.test.js"],
+  "tools/module-loads.mjs": ["test/module-loads.test.js"],
   "tools/guard-mutations.mjs": ["test/guard-mutations.test.js"],
   "host/workspace-driver.js": ["test/workspace-driver.test.js"],
 };
