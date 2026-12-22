@@ -171,7 +171,7 @@ describe("module-loads: tokenize", () => {
     it("refuses await or yield where a name is declared or an operator cannot stand", () => {
         for (const word of ["await", "yield"]) {
             const why = new RegExp(`"${word}" used as a name`);
-            for (const before of ["function ", "function* ", "new "]) refuses(`${before}${word}(a)`, why);
+            for (const before of ["function ", "function* ", "new ", "let ", "const ", "var "]) refuses(`${before}${word}(a)`, why);
             for (const text of [`class ${word} {}`, `class A extends ${word} {}`, `import ${word} from "./x.js"`, `import * as ${word} from "./x.js"`, `let ${word}\na`, `const ${word}\na`, `var ${word}\na`]) refuses(text, why);
         }
     });
@@ -194,6 +194,63 @@ describe("module-loads: tokenize", () => {
         }
     });
 
+    // The review of PR #24 at 0b8ff799f5e5: the decisions below could be removed with every test
+    // still green. Each word is listed here again on purpose, so dropping one from the tokenizer
+    // turns a test red.
+    it("ends a line comment, a string and a regular expression at a lone carriage return", () => {
+        assert.deepEqual(kinds('// c\rimport("node:https")'), ["id:import", "punct:(", 'str:"node:https"', "punct:)"]);
+        for (const end of ["\n", "\r", "\r\n"]) {
+            for (const q of ["'", '"']) refuses(`a = ${q}b${end}c${q};`, /unterminated string/);
+            refuses(`a = /b${end}c/;`, /unterminated regular expression/);
+            refuses(`a = /b\\${end}c/;`, /unterminated regular expression/);
+            refuses(`a${end}/b/g`, /a slash first on its line after a value/);
+        }
+    });
+
+    it("refuses each loader word inside a regular expression literal, in any case", () => {
+        for (const word of ["import", "require", "IMPORT", "Require", "createRequire"]) refuses(`a = /b ${word}(c)/;`, /a loader word inside a regular expression literal/);
+    });
+
+    it("reads a slash after each operator word as a regular expression", () => {
+        for (const word of ["return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else"]) {
+            assert.deepEqual(kinds(`${word} /'/g`), [`id:${word}`, "regex:/'/g"]);
+        }
+    });
+
+    it("refuses a slash after each word that does not decide it", () => {
+        for (const word of ["break", "catch", "class", "const", "continue", "debugger", "default", "enum", "export", "extends", "finally", "for", "function", "if",
+            "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set", "await", "yield",
+            "implements", "interface", "package", "private", "protected", "public"]) {
+            refuses(`${word} /a/g`, new RegExp(`a slash after "${word}" \\(division or regular expression: not decided\\)`));
+        }
+    });
+
+    it("reads a slash after the parenthesis of each control statement as a regular expression", () => {
+        for (const word of ["if", "while", "for", "with"]) assert.deepEqual(kinds(`${word} (a) /'/g`), [`id:${word}`, "punct:(", "id:a", "punct:)", "regex:/'/g"]);
+    });
+
+    it("refuses await or yield before each word that cannot open an operand", () => {
+        for (const word of ["await", "yield"]) {
+            for (const next of ["in", "instanceof", "of", "as", "if", "for", "while", "do", "return", "var", "const", "switch", "throw", "try", "break",
+                "continue", "debugger", "with", "else", "case", "default", "catch", "finally", "enum", "export", "extends"]) refuses(`${word} ${next} a`, new RegExp(`"${word}" used as a name`));
+        }
+    });
+
+    it("refuses await or yield when its line ends before the next token", () => {
+        for (const word of ["await", "yield"]) {
+            const why = new RegExp(`"${word}" used as a name`);
+            for (const text of [`var a, ${word}\nb = 1;`, `break ${word}\nfoo();`, `continue ${word}\rfoo();`, `let a, ${word} // c\r\nb;`, `a = ${word} /*\n*/ b;`, `${word}\n(a)`, `${word}\n{ a }`, `${word}\n"a"`, `${word}\n1`]) refuses(text, why);
+            assert.deepEqual(kinds(`${word} /* c */ a(\nb)`), [`id:${word}`, "id:a", "punct:(", "id:b", "punct:)"]);
+        }
+    });
+
+    it("reads each punctuator, number form and joiner in a name as one token", () => {
+        for (const sign of [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "+=", "-=", "*=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
+            ";", ",", "<", ">", "+", "-", "*", "%", "&", "|", "^", "!", "~", "?", ":", "=", "."]) assert.deepEqual(kinds(`a ${sign} b`), ["id:a", `punct:${sign}`, "id:b"]);
+        for (const number of ["0xabcdefn", "0XAB_CD", "0o17_7", "0O17", "0b1_0", "0B10n", "123", "12_3.4_5", "10.", ".55", ".5_5", "1e5", "1E+1_0", "12e-34", ".5e12"]) assert.deepEqual(kinds(`${number};`), [`num:${number}`, "punct:;"]);
+        for (const name of ["a\u200cb", "a\u200db", "a$b"]) assert.deepEqual(kinds(name), [`id:${name}`]);
+    });
+
     it("reads every file of the relay's own source", () => {
         const files = ["src", "host"].flatMap((d) => readdirSync(new URL(`../${d}/`, import.meta.url), { recursive: true }).map((f) => `${d}/${f.replaceAll("\\", "/")}`)).filter((f) => f.endsWith(".js"));
         assert.ok(files.length > 20, `only ${files.length} files`);
@@ -209,6 +266,7 @@ describe("module-loads: cook", () => {
         assert.equal(cook("\\u{72}equire"), "require");
         assert.equal(cook("\\u{10ffff}"), "\u{10ffff}");
         assert.equal(cook("a\\\nb\\\r\nc"), "abc");
+        assert.equal(cook("req\\\ruire"), "require");
         assert.equal(cook("a\\\u2028b\\\u2029c"), "abc");
         assert.equal(cook("\\n\\t\\\\\\'\\q\\0"), "\n\t\\'q\0");
         for (const bad of ["\\x7", "\\xzz", "\\u12", "\\u{}", "\\u{110000}", "\\u{12", "\\1", "\\08", "\\"]) assert.equal(cook(bad), null, bad);

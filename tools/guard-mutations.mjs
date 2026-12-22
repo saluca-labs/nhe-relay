@@ -153,6 +153,17 @@ const MUTANTS = [
   { name: "installer I134: a line end escaped in a regular expression accepted", file: "tools/module-loads.mjs", from: 'j++;\n                    if (j >= n || LINE_END.test(text[j]))', to: 'j++;\n                    if (j >= n && LINE_END.test(text[j]))' },
   { name: "installer I135: the character after an escaped carriage return skipped", file: "tools/module-loads.mjs", from: 'text[j + 1] === "\\r" && text[j + 2] === "\\n"', to: 'text[j + 1] === "\\r" || text[j + 2] === "\\n"' },
   { name: "installer I136: an escaped U+2028 or U+2029 kept in a string's value", file: "tools/module-loads.mjs", from: 'e === "\\u2028" || e === "\\u2029"', to: 'e === "\\u2028" && e === "\\u2029"' },
+  // The review of PR #24 at 0b8ff799f5e5: decisions no test noticed the loss of, and await last on its line.
+  { name: "installer I137: a line comment not ended by a carriage return", file: "tools/module-loads.mjs", from: "const LINE_END = /[\\n\\r", to: "const LINE_END = /[\\n" },
+  { name: "installer I138: require inside a regular expression literal accepted", file: "tools/module-loads.mjs", from: "if (/import|require/i.test(v))", to: "if (/import/i.test(v))" },
+  { name: "installer I139: a slash after a with head read as a division", file: "tools/module-loads.mjs", from: '"while", "for", "with"]);', to: '"while", "for"]);' },
+  { name: "installer I140: a carriage return inside a string accepted", file: "tools/module-loads.mjs", from: 'text[j] === "\\n" || text[j] === "\\r") cannot(', to: 'text[j] === "\\n") cannot(' },
+  { name: "installer I141: an escaped lone carriage return kept in a string's value", file: "tools/module-loads.mjs", from: 'e === "\\r") {', to: 'e === "\\r" && body[i + 1] === "\\n") {' },
+  { name: "installer I142: await or yield last on its line accepted", file: "tools/module-loads.mjs", from: "if (LINE_END.test(text.slice(T[k].pos + T[k].v.length, next.pos))) return true;", to: "" },
+  // One mutant per word: each is misspelled where it is first quoted, which is in the set named.
+  ...["return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else"].map((w, i) => ({ name: `installer I${143 + i}: a slash after ${w} read as a division`, file: "tools/module-loads.mjs", from: `"${w}"`, to: `"~${w}"` })),
+  ...["break", "catch", "class", "const", "continue", "debugger", "default", "enum", "export", "extends", "finally", "for", "function", "if", "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set",
+    "implements", "interface", "package", "private", "protected", "public"].map((w, i) => ({ name: `installer I${154 + i}: a slash after ${w} guessed, not refused`, file: "tools/module-loads.mjs", from: `"${w}"`, to: `"~${w}"` })),
   // G1-G10: the runner's own limits and stop signals (Worker CI at aee4736f98db waited six hours on I57). The
   // guard text is written in pieces so the first match in this file is the guard, not this list.
   { name: "runner G1: a test run that could not start counted like any other", file: "tools/guard-mutations.mjs", from: "if (r.error) " + 'return "cannot-tell";', to: "" },

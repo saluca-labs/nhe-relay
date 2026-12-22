@@ -46,8 +46,8 @@
 // a regular expression, a loader word inside a regular expression literal) is refused whole. So
 // is a form that is read differently by a module, by CommonJS or by a reader of the text: a
 // leading byte-order mark, a hashbang line, <!-- or --> (comments in CommonJS), U+2028 or U+2029
-// outside a string (they end a line), await or yield used as a name, and a slash first on its
-// line after a value (the statement may have ended without a semicolon).
+// outside a string (they end a line), await or yield used as a name or last on its line, and a
+// slash first on its line after a value (the statement may have ended without a semicolon).
 //
 // Limits, stated so nobody reads more into it: this is not a JavaScript parser and not a
 // sandbox. It does not prove the file is valid JavaScript. A loader reached without naming it
@@ -97,7 +97,8 @@ const UNDECIDED_BEFORE_SLASH = new Set([
 // await and yield are read as operators only. These words and signs, next to one, show a plain
 // name (or a yield without an operand, which looks the same): the file is refused. A use that
 // reads the same both ways (await (x), await [x], await + x, yield * x) gives the same tokens
-// either way, so it is accepted; a slash after either word is always refused.
+// either way, so it is accepted; a slash after either word is always refused, and so is a line
+// end: the operand of await or yield must begin on the same line.
 const NAME_BEFORE = new Set(["function", "class", "extends", "new", "import", "as", "let", "const", "var"]);
 const NO_OPERAND = new Set([
     "in", "instanceof", "of", "as", "if", "for", "while", "do", "return", "var", "const", "switch", "throw", "try", "break",
@@ -137,6 +138,8 @@ export function tokenize(text) {
         if (prev?.v === "*" && T[k - 2]?.t === "id" && T[k - 2].v === "function") return true;
         const next = T[k + 1];
         if (next === undefined) return true;
+        // The statement may have ended with the line (var a, await; break await), and yield ends there.
+        if (LINE_END.test(text.slice(T[k].pos + T[k].v.length, next.pos))) return true;
         if (next.t === "id") return NO_OPERAND.has(next.v);
         if (next.t !== "punct") return false;
         return !OPERAND_SIGNS.has(next.v) && !(T[k].v === "yield" && next.v === "*");
