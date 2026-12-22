@@ -141,6 +141,8 @@ export function tokenize(text) {
         // The statement may have ended with the line (var a, await; break await), and yield ends there.
         if (LINE_END.test(text.slice(T[k].pos + T[k].v.length, next.pos))) return true;
         if (next.t === "id") return NO_OPERAND.has(next.v);
+        // A chunk that begins with the brace closing a substitution (`${await}`) is no operand; a new template is.
+        if (next.t === "tpl") return next.v.startsWith("}");
         if (next.t !== "punct") return false;
         return !OPERAND_SIGNS.has(next.v) && !(T[k].v === "yield" && next.v === "*");
     };

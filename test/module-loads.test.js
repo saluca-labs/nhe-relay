@@ -244,6 +244,19 @@ describe("module-loads: tokenize", () => {
         }
     });
 
+    // The review of PR #24 at 98331f50484d: the chunk that closes a substitution is not an operand.
+    it("refuses await or yield last in a template substitution, and accepts a template as its operand", () => {
+        for (const word of ["await", "yield"]) {
+            const why = new RegExp(`"${word}" used as a name`);
+            for (const text of [`\`\${${word}}\``, `\`\${a + ${word}}\``, `\`\${${word} /* c */ } b\``, `\`\${${word}}\${b}\``, `\`\${a}\${${word}} \${b}\``, `\`\${\`\${${word}}\`}\``]) refuses(text, why);
+            assert.deepEqual(kinds(`${word} \`a\``), [`id:${word}`, "tpl:`a`"]);
+            assert.deepEqual(kinds(`${word} \`\${b}\``), [`id:${word}`, "tpl:`${", "id:b", "tpl:}`"]);
+            assert.deepEqual(kinds(`\`\${${word} b}\``), ["tpl:`${", `id:${word}`, "id:b", "tpl:}`"]);
+            assert.deepEqual(kinds(`\`\${${word} \`b\`}\``), ["tpl:`${", `id:${word}`, "tpl:`b`", "tpl:}`"]);
+            assert.deepEqual(kinds(`\`\${o.${word}}\``), ["tpl:`${", "id:o", "punct:.", `id:${word}`, "tpl:}`"]);
+        }
+    });
+
     it("reads each punctuator, number form and joiner in a name as one token", () => {
         for (const sign of [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "+=", "-=", "*=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
             ";", ",", "<", ">", "+", "-", "*", "%", "&", "|", "^", "!", "~", "?", ":", "=", "."]) assert.deepEqual(kinds(`a ${sign} b`), ["id:a", `punct:${sign}`, "id:b"]);

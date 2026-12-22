@@ -160,6 +160,9 @@ const MUTANTS = [
   { name: "installer I140: a carriage return inside a string accepted", file: "tools/module-loads.mjs", from: 'text[j] === "\\n" || text[j] === "\\r") cannot(', to: 'text[j] === "\\n") cannot(' },
   { name: "installer I141: an escaped lone carriage return kept in a string's value", file: "tools/module-loads.mjs", from: 'e === "\\r") {', to: 'e === "\\r" && body[i + 1] === "\\n") {' },
   { name: "installer I142: await or yield last on its line accepted", file: "tools/module-loads.mjs", from: "if (LINE_END.test(text.slice(T[k].pos + T[k].v.length, next.pos))) return true;", to: "" },
+  // The review of PR #24 at 98331f50484d: await or yield last in a template substitution.
+  { name: "installer I186: await or yield last in a template substitution accepted", file: "tools/module-loads.mjs", from: 'if (next.t === "tpl") return next.v.startsWith("}");', to: "" },
+  { name: "installer I187: a template literal after await or yield refused", file: "tools/module-loads.mjs", from: 'return next.v.startsWith("}");', to: "return true;" },
   // One mutant per word: each is misspelled where it is first quoted, which is in the set named.
   ...["return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do", "else"].map((w, i) => ({ name: `installer I${143 + i}: a slash after ${w} read as a division`, file: "tools/module-loads.mjs", from: `"${w}"`, to: `"~${w}"` })),
   ...["break", "catch", "class", "const", "continue", "debugger", "default", "enum", "export", "extends", "finally", "for", "function", "if", "import", "switch", "try", "var", "while", "with", "let", "static", "async", "of", "get", "set",
