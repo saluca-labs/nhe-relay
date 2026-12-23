@@ -478,9 +478,9 @@ export function scanLoads(text) {
             if (!accounted.has(i)) createRequireUse(i);
         } else if (t.v === CONSTRUCTOR) {
             if (property || !p(i + 1, "(")) hidden(i, "constructor used other than as a method definition (it reaches the Function constructor)");
-        } else if (t.v === "with" && !property) {
-            hidden(i, "with can expose constructor as a bare name");
-        } else if (t.v === "_compile" || (t.v === "load" && property && id(i - 2, "module")) || REFUSED_NAMES.includes(t.v)) {
+        } else if (REFUSED_NAMES.includes(t.v)) {
+            hidden(i, `${t.v} can load code the build cannot see`);
+        } else if ((t.v === "with" && !property) || t.v === "_compile" || (t.v === "load" && property && id(i - 2, "module"))) {
             hidden(i, `${t.v} can load code the build cannot see`);
         }
     }
