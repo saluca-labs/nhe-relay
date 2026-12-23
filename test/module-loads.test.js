@@ -289,4 +289,15 @@ describe("module-loads: scanLoads", () => {
         ];
         for (const text of refused) assert.equal(kindOf(text), "hidden", text);
     });
+
+    it("refuses BOM+hashbang bypass, with, module.load/_compile, and uncovered export/createRequire paths", () => {
+        assert.deepEqual(scanLoads("\uFEFF#!/usr/bin/env node\nimport './a.js';"), ["./a.js"]);
+        assert.equal(kindOf('with ({}) { constructor("x")(); }'), "hidden");
+        assert.equal(kindOf("module.load('./x.js');"), "hidden");
+        assert.equal(kindOf("m._compile('x', 'y');"), "hidden");
+        assert.equal(kindOf('export * "./x.js";'), "hidden");
+        assert.equal(kindOf('export { 1 } from "./x.js";'), "hidden");
+        assert.equal(kindOf('import { createRequire } from "node:module"; const f = createRequire;'), "hidden");
+        assert.equal(kindOf('import { createRequire } from "node:module"; createRequire(import.meta.url)(x);'), "non-literal");
+    });
 });

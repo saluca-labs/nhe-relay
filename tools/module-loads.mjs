@@ -151,7 +151,8 @@ export function tokenize(text) {
         return "regex";
     };
 
-    if (text.startsWith("#!")) while (i < n && !LINE_END.test(text[i])) i++;
+    if (text.startsWith("\uFEFF")) i = 1;
+    if (text.startsWith("#!", i)) while (i < n && !LINE_END.test(text[i])) i++;
     while (i < n) {
         const c = text[i];
         if (SPACE.test(c)) {
@@ -477,7 +478,9 @@ export function scanLoads(text) {
             if (!accounted.has(i)) createRequireUse(i);
         } else if (t.v === CONSTRUCTOR) {
             if (property || !p(i + 1, "(")) hidden(i, "constructor used other than as a method definition (it reaches the Function constructor)");
-        } else if (REFUSED_NAMES.includes(t.v)) {
+        } else if (t.v === "with" && !property) {
+            hidden(i, "with can expose constructor as a bare name");
+        } else if (t.v === "_compile" || (t.v === "load" && property && id(i - 2, "module")) || REFUSED_NAMES.includes(t.v)) {
             hidden(i, `${t.v} can load code the build cannot see`);
         }
     }
