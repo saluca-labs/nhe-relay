@@ -170,6 +170,18 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
     expect((await withKey(key + "9")).slice(4).map(r => r.ok)).toEqual([true, true, true]);
   });
 
+  it("the credential is never sent over plain http except to loopback", async () => {
+    const send = async url => {
+      const { fetcher, auths } = channelLike();
+      const results = await checkApprovalChannel({ url, credential: TEST_RELAY_CREDENTIAL, fetcher });
+      return { sent: auths.length, ok: results.map(r => r.ok), detail: results[0].detail };
+    };
+    for (const url of ["http://tiresias.test/a", "http://192.0.2.5/a", "http://127.0.0.1.tiresias.test/a", "http://a.localhost.test/", "http://127.0.0.1@tiresias.test/a", "ftp://localhost/a", "tiresias.test/a"])
+      expect(await send(url), url).toEqual({ sent: 0, ok: [false, false, false, false], detail: "not sent: the url must be https, or http to loopback" });
+    for (const url of [AURL, "http://127.0.0.1:8080/a", "http://localhost:8080/a", "http://[::1]:8080/a"])
+      expect(await send(url), url).toEqual({ sent: 4, ok: [true, true, true, true], detail: "status 200" });
+  });
+
   it("a credential no header can carry is never repeated in a result", async () => {
     const results = await checkApprovalChannel({ url: "http://127.0.0.1:1/", credential: "tzr_first-half\nsecond-half" });
     expect(results[0].detail).toBe("unreachable: request failed");
@@ -328,6 +340,24 @@ describe("T1.16 review gap 3: a live approval channel can be held to the contrac
     }
   });
 
+  it("a channel that never answers times out after 10 seconds and fails every check", async () => {
+    const real = AbortSignal.timeout, asked = [];
+    // Without the tool's limit the server drops the request after 2 seconds, which is not a timeout.
+    const srv = httpServer((_req, res) => { setTimeout(() => res.destroy(), 2_000).unref(); });
+    await new Promise(r => srv.listen(0, "127.0.0.1", r));
+    AbortSignal.timeout = ms => { asked.push(ms); return real.call(AbortSignal, 100); };
+    try {
+      const results = await checkApprovalChannel({ url: `http://127.0.0.1:${srv.address().port}/`, credential: TEST_RELAY_CREDENTIAL });
+      expect(results.map(r => r.ok)).toEqual([false, false, false, false]);
+      expect(results[0].detail).toBe("unreachable: timed out");
+      expect(asked).toEqual([10_000, 10_000, 10_000, 10_000]);
+    } finally {
+      AbortSignal.timeout = real;
+      srv.closeAllConnections();
+      await new Promise(r => srv.close(r));
+    }
+  });
+
   it("an unreachable channel fails every check (cannot tell is never a pass)", async () => {
     const results = await checkApprovalChannel({ url: "http://127.0.0.1:1/cp/enterprise/approval", credential: TEST_RELAY_CREDENTIAL });
     expect(results.every(r => !r.ok)).toBe(true);
@@ -384,6 +414,15 @@ describe("T1.16a: the conformance command line exit codes", () => {
     } finally {
       await s.close();
     }
+  });
+
+  it("exits 1 for a signing key without --signed, never skipping the signature checks", async () => {
+    await withChannel(async url => {
+      const r = await run(["--url", url], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL, APPROVAL_CONFORMANCE_SIGNING_KEY: SIGNING_KEY });
+      expect(r.code, r.stdout).toBe(1);
+      expect(r.stdout).toContain("FAIL  the signature covers");
+      expect(r.stdout + r.stderr).not.toContain(SIGNING_KEY);
+    });
   });
 
   it("--signed exits 1 for a signature made with a key weaker than the contract allows", async () => {

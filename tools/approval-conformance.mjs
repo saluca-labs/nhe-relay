@@ -16,7 +16,8 @@
 //
 // Usage:
 //   APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <url>
-//   ... plus APPROVAL_CONFORMANCE_SIGNING_KEY=<key> and --signed <signed-approval.json>
+//   ... plus APPROVAL_CONFORMANCE_SIGNING_KEY=<key> and --signed <signed-approval.json> (one without the other fails)
+// The url must be https, or http to loopback (127.0.0.1, localhost, [::1]): nothing is sent to any other.
 // Secrets are read from env and never printed: a result carries no text from an exception, an answer
 // or the signed file, because each of them can repeat a secret. Exit 0 only when every check passes.
 
@@ -55,6 +56,13 @@ const schemaErrors = (def, value) =>
 /** The contract's minimum for the shared signing key (schema.json, signed_approval.signature). */
 const strongKey = key => key.length >= 32 && new Set(key).size >= 10;
 
+/** True when the relay credential may be sent to `url`: https, or plain http that stays on this host. */
+function safeToSend(url) {
+  if (!URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" || (protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(hostname));
+}
+
 const nonce = () => randomBytes(16).toString("hex");
 
 /**
@@ -68,6 +76,7 @@ export async function checkApprovalChannel(o) {
   const add = (check, ok, detail = "") => out.push({ check, ok, detail });
   const base = GOLDEN.cases.find(c => c.name === "supervised_creates_proposal").request.body;
   async function propose(n, credential = o.credential) {
+    if (!safeToSend(o.url)) return { status: 0, body: null, error: "not sent: the url must be https, or http to loopback" };
     try {
       const resp = await fetcher(o.url, {
         method: "POST",
@@ -80,13 +89,13 @@ export async function checkApprovalChannel(o) {
       try { body = await resp.json(); } catch { /* not JSON */ }
       return { status: resp.status, body };
     } catch (e) {
-      return { status: 0, body: null, error: noAnswer(e) };
+      return { status: 0, body: null, error: `unreachable: ${noAnswer(e)}` };
     }
   }
   // The schema holds the contract id, the apr_ id shape and the one status a proposal may have, "pending".
   const errsOf = r => (r.status === 200 ? schemaErrors("proposal_response", r.body) : []);
   const idOf = r => (r.status === 200 && errsOf(r).length === 0 ? r.body.approval_id : null);
-  const say = r => (r.status === 0 ? `unreachable: ${r.error}` : [`status ${r.status}`, ...errsOf(r)].join("; "));
+  const say = r => (r.status === 0 ? r.error : [`status ${r.status}`, ...errsOf(r)].join("; "));
 
   const n1 = nonce();
   const r1 = await propose(n1);
@@ -144,7 +153,9 @@ async function main(argv) {
   if (signedFile) {
     try { signedApproval = JSON.parse(readFileSync(signedFile, "utf8")); } catch { signedApproval = null; }
   }
-  const results = await checkApprovalChannel({ url, credential, signedApproval, signingKey: signedFile ? process.env.APPROVAL_CONFORMANCE_SIGNING_KEY ?? "" : undefined });
+  // A key without --signed still asks for the signature checks, which then fail: there is nothing to check.
+  const signingKey = process.env.APPROVAL_CONFORMANCE_SIGNING_KEY ?? (signedFile ? "" : undefined);
+  const results = await checkApprovalChannel({ url, credential, signedApproval, signingKey });
   for (const r of results) console.log(`${r.ok ? "pass" : "FAIL"}  ${r.check}${r.detail ? "  (" + r.detail + ")" : ""}`);
   return results.every(r => r.ok) ? 0 : 1;
 }
