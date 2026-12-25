@@ -5,18 +5,20 @@
 // The relay's own tests run the contract against a fixture; this tool runs the SAME contract
 // against a live implementation (tiresias-zt POST /cp/enterprise/approval (built by T1.32)), so the server
 // side is proven by the server, not by the fixture. It checks:
-//   1. a proposal gets a 200 schema-valid pending response with an apr_ id;
+//   1. a proposal gets a 200 schema-valid pending response with an apr_ id (so do 2 and 3);
 //   2. the same proposal_nonce again returns the SAME approval id (a network retry is idempotent);
 //   3. a new proposal_nonce for the identical call returns a NEW approval id (ADP-6);
 //   4. a wrong bearer credential is refused with 401 or 403;
 //   5. with --signed <file>: a signed approval the channel issued is schema-valid and its
-//      signature is HMAC-SHA-256 over exactly the golden signing input (signed_message format).
+//      signature is HMAC-SHA-256 over exactly the golden signing input (signed_message format),
+//      made with a key of the contract's minimum strength (32 characters, 10 distinct).
 // Every check that cannot be done is a failure, never a pass.
 //
 // Usage:
 //   APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <url>
 //   ... plus APPROVAL_CONFORMANCE_SIGNING_KEY=<key> and --signed <signed-approval.json>
-// Secrets are read from env and never printed. Exit 0 only when every check passes.
+// Secrets are read from env and never printed: a result carries no text from an exception, an answer
+// or the signed file, because each of them can repeat a secret. Exit 0 only when every check passes.
 
 import { readFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
@@ -26,7 +28,6 @@ import { validate } from "../test/support/jschema.js";
 const DIR = new URL("../contracts/tiresias-enterprise-approval/v1/", import.meta.url);
 const SCHEMA = JSON.parse(readFileSync(new URL("schema.json", DIR), "utf8"));
 const GOLDEN = JSON.parse(readFileSync(new URL("golden.json", DIR), "utf8"));
-const CONTRACT = SCHEMA.$defs.contract.const;
 
 /** Canonical JSON as the contract defines it: sorted object keys, no whitespace. */
 export function canon(v) {
@@ -39,6 +40,20 @@ export function canon(v) {
 export function signingInput(a) {
   return canon({ kind: "nhe-relay/approval", v: 1, approval_id: a.approval_id, decision: a.decision, tool: a.tool, entity_id: a.entity_id, acting_as: a.acting_as, ts: a.ts });
 }
+
+/** Why a request got no answer, in this tool's own words: fetch's message quotes a malformed header, credential included. */
+function noAnswer(e) {
+  if (e?.name === "TimeoutError") return "timed out";
+  const code = e?.cause?.code; // ECONNREFUSED, ENOTFOUND, UND_ERR_SOCKET
+  return /^(E|UND_ERR_)[A-Z0-9_]+$/.test(code) ? code : "request failed";
+}
+
+/** Schema errors of `value`, without the names of unexpected fields: the sender chose those. */
+const schemaErrors = (def, value) =>
+  validate(SCHEMA, { $ref: `#/$defs/${def}` }, value).map(e => e.replace(/: unexpected [^]*$/, ": unexpected field"));
+
+/** The contract's minimum for the shared signing key (schema.json, signed_approval.signature). */
+const strongKey = key => key.length >= 32 && new Set(key).size >= 10;
 
 const nonce = () => randomBytes(16).toString("hex");
 
@@ -65,40 +80,43 @@ export async function checkApprovalChannel(o) {
       try { body = await resp.json(); } catch { /* not JSON */ }
       return { status: resp.status, body };
     } catch (e) {
-      return { status: 0, body: null, error: e instanceof Error ? e.message : "unreachable" };
+      return { status: 0, body: null, error: noAnswer(e) };
     }
   }
-  const idOf = r => (r.status === 200 && r.body && r.body.contract === CONTRACT && /^apr_[0-9a-f]{16}$/.test(r.body.approval_id) ? r.body.approval_id : null);
+  // The schema holds the contract id, the apr_ id shape and the one status a proposal may have, "pending".
+  const errsOf = r => (r.status === 200 ? schemaErrors("proposal_response", r.body) : []);
+  const idOf = r => (r.status === 200 && errsOf(r).length === 0 ? r.body.approval_id : null);
+  const say = r => (r.status === 0 ? `unreachable: ${r.error}` : [`status ${r.status}`, ...errsOf(r)].join("; "));
 
   const n1 = nonce();
   const r1 = await propose(n1);
-  const errs = r1.status === 200 ? validate(SCHEMA, { $ref: "#/$defs/proposal_response" }, r1.body) : [];
   const id1 = idOf(r1);
-  add("proposal answered 200 with a schema-valid pending apr_ id", id1 !== null && errs.length === 0 && r1.body.status === "pending",
-    r1.status === 0 ? `unreachable: ${r1.error}` : `status ${r1.status}${errs.length ? "; " + errs.join("; ") : ""}`);
+  add("proposal answered 200 with a schema-valid pending apr_ id", id1 !== null, say(r1));
 
   const r2 = await propose(n1);
   const id2 = idOf(r2);
-  add("same proposal_nonce returns the same approval id", id1 !== null && id2 === id1, `first ${id1}, repeat ${id2}`);
+  add("same proposal_nonce returns the same approval id", id1 !== null && id2 === id1, `first ${id1}, repeat ${id2 ?? say(r2)}`);
 
   const r3 = await propose(nonce());
   const id3 = idOf(r3);
-  add("a new proposal_nonce returns a new approval id", id1 !== null && id3 !== null && id3 !== id1, `first ${id1}, new nonce ${id3}`);
+  add("a new proposal_nonce returns a new approval id", id1 !== null && id3 !== null && id3 !== id1, `first ${id1}, new nonce ${id3 ?? say(r3)}`);
 
   const r4 = await propose(nonce(), "tzr_" + "0".repeat(16) + "_" + "0".repeat(64));
   add("a wrong bearer credential is refused with 401 or 403", r4.status === 401 || r4.status === 403, `status ${r4.status}`);
 
   if (o.signedApproval !== undefined || o.signingKey !== undefined) {
     const a = o.signedApproval;
-    const sErrs = a && typeof a === "object" ? validate(SCHEMA, { $ref: "#/$defs/signed_approval" }, a) : ["not an object"];
+    const sErrs = a && typeof a === "object" ? schemaErrors("signed_approval", a) : ["not an object"];
     add("the signed approval is schema-valid", sErrs.length === 0, sErrs.join("; "));
     const tsOk = a && typeof a === "object" ? Number.isSafeInteger(a.ts) : false;
-    add("the signed approval ts is a safe integer", tsOk, tsOk ? "" : a && typeof a === "object" ? `ts is ${typeof a.ts === "number" ? a.ts : typeof a.ts}` : "no signed approval");
+    add("the signed approval ts is a safe integer", tsOk, tsOk ? "" : a && typeof a === "object" ? "ts is not a safe integer" : "no signed approval");
     const key = o.signingKey;
     let sigOk = false;
-    if (typeof key === "string" && key.length > 0 && sErrs.length === 0)
+    const hasKey = typeof key === "string" && key.length > 0;
+    if (hasKey && strongKey(key) && sErrs.length === 0)
       sigOk = createHmac("sha256", key).update(signingInput(a), "utf8").digest("hex") === a.signature;
-    add("the signature covers exactly the golden signing input", sigOk, typeof key === "string" && key ? "" : "no signing key given");
+    add("the signature covers exactly the golden signing input", sigOk,
+      !hasKey ? "no signing key given" : strongKey(key) ? "" : "the signing key is weaker than the contract allows (32 characters, 10 distinct)");
   }
   return out;
 }

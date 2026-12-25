@@ -25,8 +25,8 @@ const HELLO = { content: "hello" };
 const TOOL = fileURLToPath(new URL("../tools/approval-conformance.mjs", import.meta.url));
 const CRED_SHAPE = /^Bearer tzr_[0-9a-f]{16}_[0-9a-f]{64}$/;
 
-/** A fetcher for a channel that is idempotent per nonce but answers with the given status/contract/id shape. */
-function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false, wrongStatus = 403, extra = {} } = {}) {
+/** A fetcher for a channel that is idempotent per nonce but answers with the given status/contract/id shape; `nth` changes only the answer to that call (1 is the first). */
+function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false, wrongStatus = 403, extra = {}, nth = 0 } = {}) {
   const byNonce = new Map();
   const auths = [];
   const fetcher = async (_url, init) => {
@@ -35,17 +35,20 @@ function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acc
       return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: wrongStatus });
     const n = JSON.parse(init.body).proposal_nonce;
     if (!byNonce.has(n)) byNonce.set(n, idPrefix + (byNonce.size + 1).toString(16).padStart(16, "0"));
-    return Response.json({ contract, approval_id: byNonce.get(n), status: "pending", ...extra }, { status });
+    return Response.json({ contract, approval_id: byNonce.get(n), status: "pending", ...(nth === 0 || nth === auths.length ? extra : {}) }, { status });
   };
   return { fetcher, auths };
 }
 
 /** What a channel without a ts check would send: the fixture refuses to sign a bad ts, so sign the golden input here. */
-function signedWithTs(ts) {
+function signedWithTs(ts, key = SIGNING_KEY) {
   const msg = `{"acting_as":"agent-007","approval_id":"apr_0123456789abcdef","decision":"approve","entity_id":"acme-ent","kind":"nhe-relay/approval","tool":{"arguments":{"content":"hi"},"name":"soul.memory_write"},"ts":${ts},"v":1}`;
   return { contract: CONTRACT, approval_id: "apr_0123456789abcdef", decision: "approve", tool: { name: "soul.memory_write", arguments: { content: "hi" } },
-    entity_id: "acme-ent", acting_as: "agent-007", ts, signature: createHmac("sha256", SIGNING_KEY).update(msg, "utf8").digest("hex") };
+    entity_id: "acme-ent", acting_as: "agent-007", ts, signature: createHmac("sha256", key).update(msg, "utf8").digest("hex") };
 }
+
+/** The results for a conforming channel and an approval correctly signed with `signingKey`. */
+const withKey = signingKey => checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher: channelLike().fetcher, signedApproval: signedWithTs(NOW_SEC, signingKey), signingKey });
 
 const find = (results, prefix) => results.find(r => r.check.startsWith(prefix));
 
@@ -108,8 +111,10 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
   });
 
   it("an unreachable channel says unreachable; a reachable failure says its status", async () => {
-    const down = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher: async () => { throw new TypeError("fetch failed"); } });
-    expect(find(down, "proposal answered").detail).toBe("unreachable: fetch failed");
+    const down = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher: async () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); } });
+    expect(find(down, "proposal answered").detail).toBe("unreachable: ECONNREFUSED");
+    const slow = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher: async () => { throw new DOMException("late", "TimeoutError"); } });
+    expect(find(slow, "proposal answered").detail).toBe("unreachable: timed out");
     const { fetcher } = channelLike({ status: 503 });
     const up = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
     expect(find(up, "proposal answered").detail).toBe("status 503");
@@ -124,10 +129,60 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
     expect(find(results, "the signature covers").ok).toBe(false);
   });
 
-  it("a 200 answer that breaks the schema (an extra field) fails the proposal check", async () => {
+  it("a 200 answer that breaks the schema (an extra field) fails the proposal, idempotency and new-id checks", async () => {
     const { fetcher } = channelLike({ extra: { granted: true } });
     const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
-    expect(results.map(r => r.ok)).toEqual([false, true, true, true]);
+    expect(results.map(r => r.ok)).toEqual([false, false, false, true]);
+  });
+
+  it("a repeat answered 'approved', or with an extra field, fails the idempotency check alone", async () => {
+    for (const [extra, why] of [[{ status: "approved" }, "$.status: not in enum"], [{ granted: true }, "$: unexpected field"]]) {
+      const { fetcher } = channelLike({ extra, nth: 2 });
+      const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+      expect(results.map(r => r.ok)).toEqual([true, false, true, true]);
+      expect(results[1].detail).toContain(`repeat status 200; ${why}`);
+    }
+  });
+
+  it("a new nonce answered 'approved', or with an extra field, fails the new-id check alone", async () => {
+    for (const [extra, why] of [[{ status: "approved" }, "$.status: not in enum"], [{ granted: true }, "$: unexpected field"]]) {
+      const { fetcher } = channelLike({ extra, nth: 3 });
+      const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+      expect(results.map(r => r.ok)).toEqual([true, true, false, true]);
+      expect(results[2].detail).toContain(`new nonce status 200; ${why}`);
+    }
+  });
+
+  it("a signing key under 32 characters fails even when the signature matches it", async () => {
+    const key = Array.from({ length: 31 }, (_, i) => i.toString(36)).join(""); // 0 to 9, a to u: 31 characters, all distinct
+    expect([key.length, new Set(key).size]).toEqual([31, 31]);
+    const results = await withKey(key);
+    expect(results.slice(4).map(r => r.ok)).toEqual([true, true, false]);
+    expect(results[6].detail).toContain("weaker than the contract");
+    expect((await withKey(key + "v")).slice(4).map(r => r.ok)).toEqual([true, true, true]);
+  });
+
+  it("a signing key under 10 distinct characters fails even when the signature matches it", async () => {
+    const key = "012345678".repeat(4); // 36 characters, 9 distinct
+    const results = await withKey(key);
+    expect(results.slice(4).map(r => r.ok)).toEqual([true, true, false]);
+    expect(results[6].detail).toContain("weaker than the contract");
+    expect((await withKey(key + "9")).slice(4).map(r => r.ok)).toEqual([true, true, true]);
+  });
+
+  it("a credential no header can carry is never repeated in a result", async () => {
+    const results = await checkApprovalChannel({ url: "http://127.0.0.1:1/", credential: "tzr_first-half\nsecond-half" });
+    expect(results[0].detail).toBe("unreachable: request failed");
+    for (const part of ["first-half", "second-half"]) expect(JSON.stringify(results)).not.toContain(part);
+  });
+
+  it("a field named after a secret, in an answer or in the signed approval, is never repeated in a result", async () => {
+    const { fetcher } = channelLike({ extra: { [TEST_RELAY_CREDENTIAL]: 1, ["x\n: unexpected " + TEST_RELAY_CREDENTIAL]: 1 } });
+    const signedApproval = { ...signedWithTs(NOW_SEC), [SIGNING_KEY]: 1 };
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval, signingKey: SIGNING_KEY });
+    expect(find(results, "proposal answered").detail).toBe("status 200; $: unexpected field; $: unexpected field");
+    expect(find(results, "the signed approval is schema-valid").detail).toBe("$: unexpected field");
+    for (const secret of [TEST_RELAY_CREDENTIAL, SIGNING_KEY]) expect(JSON.stringify(results)).not.toContain(secret);
   });
 
   it("a signing key without a signed approval, or a signed approval without a key, fails", async () => {
@@ -314,6 +369,36 @@ describe("T1.16a: the conformance command line exit codes", () => {
       expect(got.map(r => r.code)).toEqual(bad.map(() => 2));
       for (const r of got) expect(r.stderr).toContain("usage:");
     });
+  });
+
+  it("exits 1 and prints no part of the credential when it is malformed or the channel echoes it as a field name", async () => {
+    const malformed = await run(["--url", "http://127.0.0.1:1/"], { APPROVAL_CONFORMANCE_CREDENTIAL: "tzr_first-half\nsecond-half" });
+    expect(malformed.code).toBe(1);
+    for (const part of ["first-half", "second-half"]) expect(malformed.stdout + malformed.stderr).not.toContain(part);
+    const s = await serve(async init => Response.json({ contract: CONTRACT, approval_id: "apr_0123456789abcdef", status: "pending", [init.headers.authorization.slice(7)]: 1 }));
+    try {
+      const echoed = await run(["--url", s.url], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL });
+      expect(echoed.code).toBe(1);
+      expect(echoed.stdout).toContain("unexpected field");
+      expect(echoed.stdout + echoed.stderr).not.toContain(TEST_RELAY_CREDENTIAL);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("--signed exits 1 for a signature made with a key weaker than the contract allows", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "approval-weak-"));
+    const file = join(dir, "signed.json");
+    writeFileSync(file, JSON.stringify(signedWithTs(NOW_SEC, "short-key")), "utf8");
+    try {
+      await withChannel(async url => {
+        const weak = await run(["--url", url, "--signed", file], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL, APPROVAL_CONFORMANCE_SIGNING_KEY: "short-key" });
+        expect(weak.code, weak.stdout).toBe(1);
+        expect(weak.stdout).not.toContain("short-key");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("--signed exits 0 for a good signature, 1 for a wrong key, no key or an unreadable file, and prints no secret", async () => {

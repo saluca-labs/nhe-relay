@@ -15,13 +15,28 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const TOOL = "tools/approval-conformance.mjs", TESTS = "test/approval-conformance.test.js";
 const SRC = readFileSync(join(ROOT, TOOL), "utf8");
 
+const ANSWER = 'schemaErrors("proposal_response", r.body)';
+
 // [name, test that must fail, anchor (exactly once in the tool), replacement]
 const FAULTS = [
-  ["a non-200 answer counts", "a non-200 answer", "r.status === 200 && r.body &&", "r.body &&"],
-  ["the contract id is not read", "a wrong contract id", "r.body.contract === CONTRACT", "true"],
-  ["any approval id is accepted", "an approval id that is not", "/^apr_[0-9a-f]{16}$/.test(r.body.approval_id)", "true"],
-  ["the response schema is not checked", "a 200 answer that breaks the schema", "errs.length === 0 && r1", "r1"],
-  ["an unreachable channel gives no reason", "an unreachable channel says unreachable", "r1.status === 0 ?", "false ?"],
+  ["a non-200 answer counts", "a non-200 answer", "r.status === 200 && errsOf(r)", "errsOf(r)"],
+  ["the contract id is not read", "a wrong contract id", ANSWER, ANSWER + '.filter(e => !e.startsWith("$.contract:"))'],
+  ["any approval id is accepted", "an approval id that is not", ANSWER, ANSWER + '.filter(e => !e.startsWith("$.approval_id:"))'],
+  ["any status is accepted", "a repeat answered 'approved'", ANSWER, ANSWER + '.filter(e => !e.startsWith("$.status:"))'],
+  ["the response schema is not checked", "a 200 answer that breaks the schema", " && errsOf(r).length === 0", ""],
+  ["the repeat is not schema-checked", "a repeat answered 'approved'", "const id2 = idOf(r2)", "const id2 = r2.body?.approval_id"],
+  ["the new nonce answer is not schema-checked", "a new nonce answered 'approved'", "const id3 = idOf(r3)", "const id3 = r3.body?.approval_id"],
+  ["an unreachable channel gives no reason", "an unreachable channel says unreachable", "r.status === 0 ?", "false ?"],
+  ["a timeout is not named", "an unreachable channel says unreachable", 'e?.name === "TimeoutError"', "false"],
+  ["the exception message is printed", "a credential no header can carry", "error: noAnswer(e)", "error: e.message"],
+  ["the exception message is printed by the command line", "exits 1 and prints no part of the credential", "error: noAnswer(e)", "error: e.message"],
+  ["the name of an unexpected field is printed", "a field named after a secret", '.replace(/: unexpected [^]*$/, ": unexpected field")', ""],
+  ["a field name holding a newline is printed", "a field named after a secret", "[^]*$/", ".*$/"],
+  ["a short signing key is accepted", "a signing key under 32 characters", "key.length >= 32 && ", ""],
+  ["a signing key of 31 characters is accepted", "a signing key under 32 characters", "key.length >= 32", "key.length >= 31"],
+  ["a signing key of few distinct characters is accepted", "a signing key under 10 distinct characters", " && new Set(key).size >= 10", ""],
+  ["a signing key of 9 distinct characters is accepted", "a signing key under 10 distinct characters", "size >= 10", "size >= 9"],
+  ["the key strength is not checked", "--signed exits 1 for a signature made with a key weaker", "hasKey && strongKey(key) &&", "hasKey &&"],
   ["a repeated nonce may get a new id", "not idempotent on proposal_nonce", "id2 === id1", "id2 !== null"],
   ["the repeat sends a new nonce", "the conforming fetcher passes", "const r2 = await propose(n1)", "const r2 = await propose(nonce())"],
   ["every proposal may share one id", "folds every proposal into one id", " && id3 !== id1", ""],
