@@ -173,10 +173,11 @@ const THROW = "if (noHistory) throw new Error(noHistory);";
 const NH_FAULTS = [
   ["a history-less checkout skips the test", "copy", THROW, "if (noHistory) return;"],
   ["the no-history throw removed", "copy", THROW, ""],
-  ["a copy outside git is not detected", "copy", 'noHistory = "not', 'noHistory = false && "not'],
+  ["a failed fetch of main is not detected", "copy", 'noHistory = "not', 'noHistory = false && "not'],
   ["a shallow checkout is not detected", "shallow", "if (isShallow()) noHistory =", "if (false) noHistory ="],
 ];
 
+// GIT_ALLOW_PROTOCOL=file refuses the https fetch, so these run the same with and without a network.
 /** True when the ancestry test of `src` fails for lack of history in a new `kind` checkout. */
 function failsForNoHistory(base, kind, src) {
   const root = join(base, kind + Math.random().toString(16).slice(2)), t = join(root, "test");
@@ -189,7 +190,7 @@ function failsForNoHistory(base, kind, src) {
   }
   writeFileSync(join(t, GAPS), src);
   writeFileSync(join(t, "expect.js"), readFileSync(new URL("expect.js", import.meta.url)));
-  const r = run(join(t, GAPS), ANC, { APPROVAL_CONTRACT_UNDER_TEST: contractCopy(base, null), GIT_CEILING_DIRECTORIES: base });
+  const r = run(join(t, GAPS), ANC, { APPROVAL_CONTRACT_UNDER_TEST: contractCopy(base, null), GIT_CEILING_DIRECTORIES: base, GIT_ALLOW_PROTOCOL: "file" });
   return r.status === 1 && r.fail >= 1 && r.out.includes("no history to check the pin against");
 }
 
