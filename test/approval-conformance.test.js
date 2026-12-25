@@ -191,6 +191,17 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
   });
 });
 
+describe("T1.16a2: the signing input of a call whose arguments hold a list", () => {
+  it("a list keeps its order and its brackets, with the keys inside it sorted", async () => {
+    const args = { tags: ["b", "a", { z: 1, y: null }], none: [] };
+    const msg = `{"acting_as":"agent-007","approval_id":"apr_0123456789abcdef","decision":"approve","entity_id":"acme-ent","kind":"nhe-relay/approval","tool":{"arguments":{"none":[],"tags":["b","a",{"y":null,"z":1}]},"name":"soul.memory_write"},"ts":${NOW_SEC},"v":1}`;
+    const signed = { ...signedWithTs(NOW_SEC), tool: { name: "soul.memory_write", arguments: args }, signature: createHmac("sha256", SIGNING_KEY).update(msg, "utf8").digest("hex") };
+    const { fetcher } = channelLike();
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: signed, signingKey: SIGNING_KEY });
+    expect(results.filter(r => !r.ok)).toEqual([]);
+  });
+});
+
 describe("T1.16 review gap 3: a live approval channel can be held to the contract", () => {
   it("the conformance tool passes every check against a conforming channel over real HTTP", async () => {
     const ch = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });

@@ -37,6 +37,7 @@ const FAULTS = [
   ["the signed approval schema is not checked", "a signed approval that is null", "sErrs.length === 0, sErrs", "true, sErrs"],
   ["the signature is not compared", "a signature over a different input", '.digest("hex") === a.signature', '.digest("hex") !== ""'],
   ["acting_as is left out of the signing input", "passes every check against a conforming channel", "acting_as: a.acting_as, ", ""],
+  ["a list in the arguments loses its brackets", "a list keeps its order", 'return "[" + v.map(canon).join(",") + "]"', 'return v.map(canon).join(",")'],
   ["a key without a signed approval is skipped", "a signing key without a signed approval", " || o.signingKey !== undefined", ""],
   ["an unknown argument is ignored", "exits 2 on an argument", '!["--url", "--signed"].includes(argv[i]) || ', ""],
   ["an option without a value is ignored", "exits 2 on an argument", " || !argv[i + 1]", ""],
