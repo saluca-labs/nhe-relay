@@ -43,7 +43,7 @@ export function approvalChannel(opts) {
   const proposals = [];          // every distinct proposal received, in order
   const byNonce = new Map();     // proposal_nonce -> approval_id
   const byId = new Map();        // approval_id -> proposal
-  const requests = [];           // every POST, including idempotent repeats
+  const requests = [];           // every authenticated JSON POST, including idempotent repeats
   let mode = opts.mode ?? "up";
 
   async function handle(init) {

@@ -50,6 +50,7 @@ describe("T1.16a: the approval contract pin stays reachable from main", () => {
     let ancestor = true;
     try { git("merge-base", "--is-ancestor", PIN.source_commit, "HEAD"); } catch { ancestor = false; }
     expect(ancestor, `${PIN.source_commit} is not an ancestor of HEAD`).toBe(true);
+    expect(Object.keys(PIN.files).sort()).toEqual(["v1/golden.json", "v1/schema.json"]);
     for (const meta of Object.values(PIN.files)) {
       const atPin = git("show", `${PIN.source_commit}:${meta.source_path}`);
       expect(createHash("sha256").update(atPin).digest("hex"), meta.source_path).toBe(meta.sha256);

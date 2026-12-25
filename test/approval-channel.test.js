@@ -172,8 +172,23 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
     await invalid(ch, noActor);
     await invalid(ch, JSON.parse(`{${JSON.stringify(body(5)).slice(1, -1)},"constructor":1}`));
     await invalid(ch, JSON.parse(`{${JSON.stringify(body(6)).slice(1, -1)},"toString":1}`));
-    await isError(await ch.handle({ method: "POST", headers: { authorization: "Bearer bad" }, body: "{" }), 403, "invalid_credential");
-    await isError(await ch.handle({ method: "POST", headers: { authorization: `Bearer ${CRED}` }, body: "{" }), 400, "invalid_tool");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  const raw = (ch, authorization, text) => ch.handle({ method: "POST", headers: authorization === null ? {} : { authorization }, body: text });
+
+  it("the credential is checked before the body is parsed: 403 even when the body is not JSON", async () => {
+    const ch = channel(), open = approvalChannel({ signingKey: KEY, credential: undefined });
+    for (const auth of ["Bearer bad", "Bearer undefined", "", null]) {
+      await isError(await raw(ch, auth, "{"), 403, "invalid_credential");
+      await isError(await raw(open, auth, "{"), 403, "invalid_credential");
+    }
+    expect(ch.requests.length + open.requests.length).toBe(0);
+  });
+
+  it("a body that is not JSON is refused with 400 and a contract error, never thrown", async () => {
+    const ch = channel();
+    for (const text of ["{", "", "undefined", undefined]) await isError(await raw(ch, `Bearer ${CRED}`, text), 400, "invalid_tool");
     expect(ch.proposals.length).toBe(0);
   });
 
@@ -199,8 +214,24 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
       expect(s).toEqual(channelSign(KEY, { approval_id: id, decision, tool: sent.tool, entity_id: sent.entity_id, acting_as: sent.acting_as, ts }));
     }
     expect(await throws(() => ch.decide("apr_ffffffffffffffff", "approve", ts))).toBe(true);
-    expect(await throws(() => ch.decide(id, "maybe", ts))).toBe(true);
-    expect(await throws(() => ch.decide(id, "approve", ts + 0.5))).toBe(true);
+  });
+
+  it("an invalid decision is never signed, by decide or by the signer", async () => {
+    const ch = channel(), { signed_approval } = GOLDEN.cases.find(c => c.signed_approval);
+    const id = (await (await post(ch, body(1))).json()).approval_id;
+    for (const decision of ["maybe", "Approve", "", undefined, null, true, ["approve"]]) {
+      expect(await throws(() => ch.decide(id, decision, GOLDEN.setup.ts)), String(decision)).toBe(true);
+      expect(await throws(() => channelSign(KEY, { ...signed_approval, decision })), String(decision)).toBe(true);
+    }
+  });
+
+  it("a fractional, unsafe or non-number ts is never signed, by decide or by the signer", async () => {
+    const ch = channel(), { signed_approval } = GOLDEN.cases.find(c => c.signed_approval);
+    const id = (await (await post(ch, body(1))).json()).approval_id;
+    for (const ts of [GOLDEN.setup.ts + 0.5, 2 ** 53, -(2 ** 53), NaN, Infinity, String(GOLDEN.setup.ts), undefined, null]) {
+      expect(await throws(() => ch.decide(id, "approve", ts)), String(ts)).toBe(true);
+      expect(await throws(() => channelSign(KEY, { ...signed_approval, ts })), String(ts)).toBe(true);
+    }
   });
 
   it("an unreachable channel fails the transport, a disabled one answers 503 approval_disabled", async () => {

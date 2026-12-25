@@ -33,14 +33,39 @@ const FAULTS = [
   ["non-200 mode records the proposal", 'mode === "non200"', 'mode === "non200" && requests.length > 1'],
 ].map(([name, from, to]) => ({ name, from, to }));
 
+// T1.16a1b: one fault per fail-closed check. `red` is the test that must fail, by name. A fault in
+// jschema.js reaches only the fixture's copy; the test file keeps the real checker.
+const AUTH_LINE = "    if (!opts.credential || init", OWN = "Object.hasOwn(props, k)";
+const AUTH_FIRST = "the credential is checked before the body is parsed", NOT_JSON = "a body that is not JSON is refused with 400";
+const DECISION = "an invalid decision is never signed", TS = "ts is never signed", EXTRA = "a proposal that breaks the schema is refused with 400";
+FAULTS.push(...[
+  ["the body is parsed before the credential check", AUTH_FIRST, AUTH_LINE, "    JSON.parse(init.body);\n" + AUTH_LINE],
+  ["invalid JSON is refused before the credential check", AUTH_FIRST, AUTH_LINE,
+    '    try { JSON.parse(init.body); } catch { return Response.json({ contract: CONTRACT, error: "invalid_tool" }, { status: 400 }); }\n' + AUTH_LINE],
+  ["invalid JSON throws", NOT_JSON, "catch { return Response.json(", "catch (e) { throw e; return Response.json("],
+  ["invalid JSON answered 200", NOT_JSON, 'error: "invalid_tool" }, { status: 400 }', 'error: "invalid_tool" }, { status: 200 }'],
+  ["an invalid decision is signed", DECISION, 'decision !== "approve" && decision !== "deny"', "false"],
+  ["any ts is signed", TS, "!Number.isSafeInteger(ts)", "false"],
+  ["an unsafe integer ts is signed", TS, "Number.isSafeInteger(ts)", "Number.isInteger(ts)"],
+  ["an own constructor extra is accepted", EXTRA, OWN, `(${OWN} || k === "constructor")`, "jschema.js"],
+  ["an own toString extra is accepted", EXTRA, OWN, `(${OWN} || k === "toString")`, "jschema.js"],
+].map(([name, red, from, to, file]) => ({ name, red, from, to, file })));
+
+/** `src` with `fault` planted at its one anchor. */
+function plant(src, fault) {
+  expect(src.split(fault.from).length - 1, fault.name).toBe(1);
+  return src.replace(fault.from, () => fault.to);
+}
+
 /** A copy of the fixture, with its relative imports made absolute, after `fault` (or none). */
 function copyWith(dir, fault) {
-  let src = SRC;
-  if (fault) {
-    expect(src.split(fault.from).length - 1, fault.name).toBe(1);
-    src = src.replace(fault.from, () => fault.to);
-  }
-  const rel = [['"./jschema.js"', JSON.stringify(new URL("jschema.js", SUPPORT).href)],
+  let src = SRC, checker = new URL("jschema.js", SUPPORT).href;
+  if (fault?.file) {
+    const copy = join(dir, "jschema-" + Math.random().toString(16).slice(2) + ".mjs");
+    writeFileSync(copy, plant(readFileSync(new URL(fault.file, SUPPORT), "utf8"), fault), "utf8");
+    checker = pathToFileURL(copy).href;
+  } else if (fault) src = plant(src, fault);
+  const rel = [['"./jschema.js"', JSON.stringify(checker)],
     ['new URL("../../contracts/tiresias-enterprise-approval/", import.meta.url)',
       `new URL(${JSON.stringify(CONTRACT.href)})`]];
   for (const [a, b] of rel) {
@@ -60,16 +85,19 @@ function run(file, pattern, env) {
   const out = r.stdout || "", n = k => Number(out.match(new RegExp(`^# ${k} (\\d+)$`, "m"))?.[1] ?? NaN);
   return { status: r.status, pass: n("pass"), fail: n("fail"), out };
 }
-const fixtureRun = url => run(TEST_FILE, ".", { APPROVAL_FIXTURE_UNDER_TEST: url }).status;
+const fixtureRun = url => run(TEST_FILE, ".", { APPROVAL_FIXTURE_UNDER_TEST: url });
 
 describe("T1.16a1: planted faults in the approval channel fixture turn its tests red", () => {
   const dir = mkdtempSync(join(tmpdir(), "approval-mutants-"));
   it("an unmutated copy passes", () => {
-    expect(fixtureRun(copyWith(dir, null))).toBe(0);
+    expect(fixtureRun(copyWith(dir, null)).status).toBe(0);
   }, 90_000);
   for (const f of FAULTS)
     it(`planted fault: ${f.name}`, () => {
-      expect(fixtureRun(copyWith(dir, f))).toBe(1);
+      const r = fixtureRun(copyWith(dir, f));
+      // pass >= 1: a copy that does not load fails every test and would prove nothing.
+      expect(r.status === 1 && r.pass >= 1, r.out).toBe(true);
+      if (f.red) expect(r.out.split("\n").some(l => /^\s*not ok /.test(l) && l.includes(f.red)), r.out).toBe(true);
     }, 90_000);
   it("clean up", () => { rmSync(dir, { recursive: true, force: true }); });
 });
@@ -88,16 +116,28 @@ const PIN_FAULTS = [
   ["a proposal may omit acting_as", "v1/schema.json", CH, "a proposal that breaks the schema", '"agent",\n        "acting_as",', '"agent",', true],
   ["server_side.verified set to true", "PIN.json", GAPS, "PIN.json pins the contract", '"verified": false', '"verified": true'],
   ["source_commit is not an ancestor of HEAD", "PIN.json", GAPS, ANC, pinned, "0123456789abcdef".repeat(2) + "01234567"],
-  // 170ceae is an ancestor with an older schema.json: only the `git show` byte check catches it.
-  ["source_commit is an ancestor without the vendored bytes", "PIN.json", GAPS, ANC, pinned, "170ceaed0a4e15b2470e46c32023eccb547ddfc0"],
+  // 961acfa is on main, one commit before the contract files: only the `git show` of each file catches it.
+  ["source_commit is an ancestor without the vendored bytes", "PIN.json", GAPS, ANC, pinned, "961acfa450914edbc5f147cd24c095652ec09410"],
+  // Changed bytes with a new sha256 and the old source_commit: only the hash of the `git show` bytes catches it.
+  ["contract bytes changed and rehashed, source_commit left behind", "v1/schema.json", GAPS, ANC, '"title": "tiresias.enterprise.approval/v1"', '"title": "tiresias.enterprise.approval/v2"', true],
 ].map(([name, file, test, pattern, from, to, rehash]) => ({ name, file, test, pattern, from, to, rehash }));
+// A dropped PIN.files entry leaves the hash loops less to check, so only the exact key list in each
+// of the three tests that read PIN.files can catch it: remove one list and its two faults here go red.
+for (const [test, pattern] of [[CH, "each vendored contract file hashes to the PIN"], [GAPS, "PIN.json pins the contract"], [GAPS, ANC]])
+  for (const drop of ["v1/schema.json", GOLD])
+    PIN_FAULTS.push({ name: `PIN.files without ${drop}: ${pattern}`, test, pattern, drop });
 
 /** URL of a copy of the contract files after `fault` (or none). */
 function contractCopy(dir, fault) {
   const out = join(dir, "contract-" + Math.random().toString(16).slice(2));
   mkdirSync(join(out, "v1"), { recursive: true });
   const text = Object.fromEntries(FILES.map(f => [f, readFileSync(new URL(f, CONTRACT), "utf8")]));
-  if (fault) {
+  if (fault?.drop) {
+    const pin = JSON.parse(text["PIN.json"]);
+    expect(Object.hasOwn(pin.files, fault.drop), fault.name).toBe(true);
+    delete pin.files[fault.drop];
+    text["PIN.json"] = JSON.stringify(pin, null, 2);
+  } else if (fault) {
     expect(text[fault.file].split(fault.from).length - 1, fault.name).toBe(1);
     text[fault.file] = text[fault.file].replace(fault.from, () => fault.to);
     if (fault.rehash) {
