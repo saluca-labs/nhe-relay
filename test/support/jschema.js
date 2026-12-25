@@ -22,7 +22,7 @@ export function validate(root, schema, value, path = "$") {
     if (!KNOWN.has(k)) throw new Error(`unsupported schema keyword ${k} at ${path}`);
   if (schema.$ref !== undefined) {
     const m = /^#\/\$defs\/([A-Za-z_]+)$/.exec(schema.$ref);
-    if (!m || !root.$defs?.[m[1]]) throw new Error(`unresolvable $ref ${schema.$ref}`);
+    if (!m || !Object.hasOwn(root.$defs ?? {}, m[1])) throw new Error(`unresolvable $ref ${schema.$ref}`);
     errs.push(...validate(root, root.$defs[m[1]], value, path));
   }
   if (schema.const !== undefined && value !== schema.const) errs.push(`${path}: not const ${schema.const}`);
@@ -42,10 +42,10 @@ export function validate(root, schema, value, path = "$") {
     if (schema.maximum !== undefined && value > schema.maximum) errs.push(`${path}: above maximum ${schema.maximum}`);
   }
   if (typeOf(value) === "object") {
-    for (const r of schema.required ?? []) if (!(r in value)) errs.push(`${path}: missing ${r}`);
+    for (const r of schema.required ?? []) if (!Object.hasOwn(value, r)) errs.push(`${path}: missing ${r}`);
     const props = schema.properties ?? {};
     for (const [k, v] of Object.entries(value)) {
-      if (k in props) errs.push(...validate(root, props[k], v, `${path}.${k}`));
+      if (Object.hasOwn(props, k)) errs.push(...validate(root, props[k], v, `${path}.${k}`));
       else if (schema.additionalProperties === false) errs.push(`${path}: unexpected ${k}`);
     }
   }

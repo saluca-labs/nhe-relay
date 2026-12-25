@@ -37,6 +37,7 @@ describe("T1.16: contract - approval channel side (reference implementation)", (
   });
 
   it("each vendored contract file hashes to the PIN", () => {
+    expect(Object.keys(PIN.files).sort()).toEqual(["v1/golden.json", "v1/schema.json"]);
     for (const [rel, meta] of Object.entries(PIN.files))
       expect(createHash("sha256").update(read(rel)).digest("hex")).toBe(meta.sha256);
   });
@@ -169,6 +170,10 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
     const noActor = body(4); delete noActor.acting_as;
     expect(check("proposal_request", noActor).length > 0).toBe(true);
     await invalid(ch, noActor);
+    await invalid(ch, JSON.parse(`{${JSON.stringify(body(5)).slice(1, -1)},"constructor":1}`));
+    await invalid(ch, JSON.parse(`{${JSON.stringify(body(6)).slice(1, -1)},"toString":1}`));
+    await isError(await ch.handle({ method: "POST", headers: { authorization: "Bearer bad" }, body: "{" }), 403, "invalid_credential");
+    await isError(await ch.handle({ method: "POST", headers: { authorization: `Bearer ${CRED}` }, body: "{" }), 400, "invalid_tool");
     expect(ch.proposals.length).toBe(0);
   });
 
@@ -194,6 +199,8 @@ describe("T1.16 the approval channel fixture serves the contract (handle and dec
       expect(s).toEqual(channelSign(KEY, { approval_id: id, decision, tool: sent.tool, entity_id: sent.entity_id, acting_as: sent.acting_as, ts }));
     }
     expect(await throws(() => ch.decide("apr_ffffffffffffffff", "approve", ts))).toBe(true);
+    expect(await throws(() => ch.decide(id, "maybe", ts))).toBe(true);
+    expect(await throws(() => ch.decide(id, "approve", ts + 0.5))).toBe(true);
   });
 
   it("an unreachable channel fails the transport, a disabled one answers 503 approval_disabled", async () => {

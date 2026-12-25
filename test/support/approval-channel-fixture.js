@@ -28,6 +28,8 @@ function canon(v) {
  */
 export function channelSign(signingKey, { approval_id, decision, tool, entity_id, acting_as, ts }) {
   if (!(signingKey?.length >= 32) || new Set(signingKey).size < 10) throw new Error("signing key too weak");
+  if (decision !== "approve" && decision !== "deny") throw new Error("invalid decision");
+  if (!Number.isSafeInteger(ts)) throw new Error("invalid ts");
   const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts });
   const signature = createHmac("sha256", signingKey).update(msg, "utf8").digest("hex");
   return { contract: CONTRACT, approval_id, decision, tool, entity_id, acting_as, ts, signature };
@@ -46,12 +48,13 @@ export function approvalChannel(opts) {
 
   async function handle(init) {
     if (mode === "unreachable") throw new TypeError("fetch failed");
-    const body = JSON.parse(init.body);
-    requests.push(body);
     if (mode === "non200")
       return Response.json({ contract: CONTRACT, error: "approval_disabled" }, { status: 503 });
     if (!opts.credential || init.headers?.authorization !== `Bearer ${opts.credential}`)
       return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: 403 });
+    let body;
+    try { body = JSON.parse(init.body); } catch { return Response.json({ contract: CONTRACT, error: "invalid_tool" }, { status: 400 }); }
+    requests.push(body);
     const errs = validate(APPROVAL_SCHEMA, { $ref: "#/$defs/proposal_request" }, body);
     if (errs.length) return Response.json({ contract: CONTRACT, error: "invalid_tool", detail: errs.join("; ") }, { status: 400 });
     let approvalId = byNonce.get(body.proposal_nonce);
