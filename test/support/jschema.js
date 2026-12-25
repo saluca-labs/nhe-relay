@@ -42,10 +42,10 @@ export function validate(root, schema, value, path = "$") {
     if (schema.maximum !== undefined && value > schema.maximum) errs.push(`${path}: above maximum ${schema.maximum}`);
   }
   if (typeOf(value) === "object") {
-    for (const r of schema.required ?? []) if (!(r in value)) errs.push(`${path}: missing ${r}`);
+    for (const r of schema.required ?? []) if (!Object.hasOwn(value, r)) errs.push(`${path}: missing ${r}`);
     const props = schema.properties ?? {};
     for (const [k, v] of Object.entries(value)) {
-      if (k in props) errs.push(...validate(root, props[k], v, `${path}.${k}`));
+      if (Object.hasOwn(props, k)) errs.push(...validate(root, props[k], v, `${path}.${k}`));
       else if (schema.additionalProperties === false) errs.push(`${path}: unexpected ${k}`);
     }
   }

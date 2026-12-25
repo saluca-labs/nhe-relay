@@ -17,6 +17,7 @@ const PIN = JSON.parse(readFileSync(new URL("PIN.json", DIR)));
 describe("T1.16a: the approval contract pin", () => {
   it("PIN.json pins the contract to a real path and commit and says the server side is not yet proven", () => {
     expect(/^[0-9a-f]{40}$/.test(PIN.source_commit)).toBe(true);
+    expect(Object.keys(PIN.files).sort()).toEqual(["v1/golden.json", "v1/schema.json"]);
     for (const [rel, meta] of Object.entries(PIN.files)) {
       expect(meta.source_path).toBe("contracts/tiresias-enterprise-approval/" + rel);
       expect(createHash("sha256").update(readFileSync(new URL(rel, DIR))).digest("hex")).toBe(meta.sha256);

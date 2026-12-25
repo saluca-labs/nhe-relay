@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// T1.16: tiresias.enterprise.approval/v1 matches its pin (T1.16a1a). T1.16a1b adds the channel fixture
-// and its tests here: the golden signatures reproduced, handle and decide.
+// T1.16: tiresias.enterprise.approval/v1 matches its pin; the channel fixture reproduces every golden case.
 
 import { describe, it, expect } from "./expect.js";
 import { readFileSync } from "node:fs";
@@ -21,6 +20,8 @@ const PIN = JSON.parse(readFileSync(new URL("PIN.json", DIR)));
 /** Schema errors of `v` against one contract definition. */
 const check = (def, v) => validate(SCHEMA, { $ref: "#/$defs/" + def }, v);
 const read = rel => readFileSync(new URL(rel, DIR));
+const FIXTURE = process.env.APPROVAL_FIXTURE_UNDER_TEST || "./support/approval-channel-fixture.js";
+const { channelSign, approvalChannel } = await import(FIXTURE);
 
 /** Contract canonical JSON (sorted keys, no whitespace), not shared with the fixture. */
 function canonical(v) {
@@ -36,6 +37,7 @@ describe("T1.16: contract - approval channel side (reference implementation)", (
   });
 
   it("each vendored contract file hashes to the PIN", () => {
+    expect(Object.keys(PIN.files).sort()).toEqual(["v1/golden.json", "v1/schema.json"]);
     for (const [rel, meta] of Object.entries(PIN.files))
       expect(createHash("sha256").update(read(rel)).digest("hex")).toBe(meta.sha256);
   });
@@ -62,6 +64,14 @@ describe("T1.16 golden contract cases executed on both sides (rework gap 3)", ()
     expect(signedCases.length + proposalCases.length).toBe(GOLDEN.cases.length);
     expect(signedCases.length >= 8).toBe(true);
     for (const c of signedCases) expect(/^[0-9a-f]{64}$/.test(c.signed_approval.signature)).toBe(true);
+  });
+
+  it("channel side: the fixture signer reproduces every golden signature byte for byte", () => {
+    for (const c of signedCases) {
+      const s = channelSign(KEY, c.signed_approval);
+      if (c.tampered_signature) expect(s.signature === c.signed_approval.signature).toBe(false);
+      else expect(s).toEqual(c.signed_approval);
+    }
   });
 
   it("every signed case pins its signing input: signed_message is canon({kind, v: 1, ...}) and the signature is HMAC over exactly those bytes", () => {
@@ -97,5 +107,113 @@ describe("T1.16 signed approval ts is a safe integer (acceptance 5)", () => {
 
   it("the safe-integer bounds themselves are accepted", () => {
     for (const ts of [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 0]) expect(withTs(ts)).toEqual([]);
+  });
+});
+
+describe("T1.16 the approval channel fixture serves the contract (handle and decide)", () => {
+  const KEY = GOLDEN.setup.signing_key;
+  const CRED = "test-only-relay-credential";
+  const nonce = n => n.toString(16).padStart(32, "0");
+  const body = (n, over = {}) => ({ contract: CONTRACT, agent: "acme", acting_as: "agent-007",
+    tool: { name: "soul.memory_write", arguments: { content: "hello" } }, entity_id: "agent-emp-001",
+    proposal_nonce: nonce(n), ...over });
+  const channel = mode => approvalChannel({ url: "https://approval.test/cp/enterprise/approval", signingKey: KEY, credential: CRED, mode });
+  const post = (ch, b, cred = CRED) =>
+    ch.handle({ method: "POST", headers: cred === null ? {} : { authorization: `Bearer ${cred}` }, body: JSON.stringify(b) });
+  const throws = async fn => { try { await fn(); return false; } catch { return true; } };
+  const isError = async (res, status, error) => {
+    expect(res.status).toBe(status);
+    const j = await res.json();
+    expect(j.error).toBe(error);
+    expect(check("error", j)).toEqual([]);
+  };
+  const invalid = async (ch, b) => isError(await post(ch, b), 400, "invalid_tool");
+
+  it("a valid proposal with the right credential gets a pending approval id that matches the schema", async () => {
+    const ch = channel();
+    const res = await post(ch, body(1));
+    expect(res.status).toBe(200);
+    const j = await res.json();
+    expect(check("proposal_response", j)).toEqual([]);
+    expect(ch.proposals.length).toBe(1);
+    expect(ch.proposals[0].approval_id).toBe(j.approval_id);
+  });
+
+  it("a wrong or missing bearer credential is refused with 403 and records no proposal", async () => {
+    const ch = channel();
+    for (const c of ["not-the-credential", "", "undefined", CRED + "x", CRED.slice(1), null])
+      await isError(await post(ch, body(1), c), 403, "invalid_credential");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("a channel with no credential configured refuses every bearer, Bearer undefined included", async () => {
+    for (const credential of [undefined, null, ""]) {
+      const ch = approvalChannel({ signingKey: KEY, credential });
+      for (const c of [`${credential}`, CRED, null]) await isError(await post(ch, body(1), c), 403, "invalid_credential");
+      expect(ch.proposals.length).toBe(0);
+    }
+  });
+
+  it("the signer refuses a key under 32 characters or under 10 distinct characters", async () => {
+    const { signed_approval } = GOLDEN.cases.find(c => c.signed_approval);
+    const refuses = key => throws(() => channelSign(key, signed_approval));
+    const ten = "0123456789".repeat(4);
+    for (const key of [undefined, "", "k", ten.slice(0, 31), "123456789".repeat(4)]) expect(await refuses(key), String(key)).toBe(true);
+    expect(await refuses(ten.slice(0, 32))).toBe(false);
+  });
+
+  it("a proposal that breaks the schema is refused with 400 and records no proposal", async () => {
+    const ch = channel();
+    await invalid(ch, body(1, { extra: 1 }));
+    await invalid(ch, { ...body(2), proposal_nonce: "short" });
+    await invalid(ch, body(3, { tool: undefined }));
+    const noActor = body(4); delete noActor.acting_as;
+    expect(check("proposal_request", noActor).length > 0).toBe(true);
+    await invalid(ch, noActor);
+    await invalid(ch, JSON.parse(`{${JSON.stringify(body(5)).slice(1, -1)},"constructor":1}`));
+    await invalid(ch, JSON.parse(`{${JSON.stringify(body(6)).slice(1, -1)},"toString":1}`));
+    await isError(await ch.handle({ method: "POST", headers: { authorization: "Bearer bad" }, body: "{" }), 403, "invalid_credential");
+    await isError(await ch.handle({ method: "POST", headers: { authorization: `Bearer ${CRED}` }, body: "{" }), 400, "invalid_tool");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("the same nonce returns the same approval id, a new nonce always gets a new one", async () => {
+    const ch = channel();
+    const a = (await (await post(ch, body(1))).json()).approval_id;
+    const again = (await (await post(ch, body(1))).json()).approval_id;
+    const b = (await (await post(ch, body(2))).json()).approval_id;
+    expect(again).toBe(a);
+    expect(b === a).toBe(false);
+    expect(ch.proposals.length).toBe(2);
+    expect(ch.requests.length).toBe(3);
+  });
+
+  it("decide signs over the tool, entity and employee of the proposal it received", async () => {
+    const ch = channel();
+    const sent = body(1, { acting_as: "agent-042", tool: { name: "repo.push", arguments: { branch: "b", force: false } } });
+    const id = (await (await post(ch, sent)).json()).approval_id;
+    const ts = GOLDEN.setup.ts;
+    for (const decision of ["approve", "deny"]) {
+      const s = ch.decide(id, decision, ts);
+      expect(check("signed_approval", s)).toEqual([]);
+      expect(s).toEqual(channelSign(KEY, { approval_id: id, decision, tool: sent.tool, entity_id: sent.entity_id, acting_as: sent.acting_as, ts }));
+    }
+    expect(await throws(() => ch.decide("apr_ffffffffffffffff", "approve", ts))).toBe(true);
+    expect(await throws(() => ch.decide(id, "maybe", ts))).toBe(true);
+    expect(await throws(() => ch.decide(id, "approve", ts + 0.5))).toBe(true);
+  });
+
+  it("an unreachable channel fails the transport, a disabled one answers 503 approval_disabled", async () => {
+    expect(await throws(() => post(channel("unreachable"), body(1)))).toBe(true);
+    const ch = channel("non200");
+    await isError(await post(ch, body(1)), 503, "approval_disabled");
+    expect(ch.proposals.length).toBe(0);
+  });
+
+  it("an error body with a field outside the contract fails the error schema", () => {
+    const e = { contract: CONTRACT, error: "invalid_credential" };
+    expect(check("error", e)).toEqual([]);
+    expect(check("error", { ...e, detail: "why" })).toEqual([]);
+    expect(check("error", { ...e, approval_id: APR_ID }).length > 0).toBe(true);
   });
 });
