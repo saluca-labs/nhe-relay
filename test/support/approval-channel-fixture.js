@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Saluca Labs
 //
-// The approval channel's side of tiresias.enterprise.approval/v1, as a test fixture
-// (T1.16). It plays tiresias-zt POST /cp/enterprise/approval (built by T1.32): it checks every
-// proposal against the contract schema, is idempotent on proposal_nonce (the same nonce
-// returns the same approval id, a new nonce always gets a NEW approval id) and, when the
-// test plays the human, signs the decision over the tool and arguments of the proposal it
-// actually received. It shares no code with the relay's verifier: the signer below is
-// written from the contract text, so a relay that drifts from the contract fails here.
+// Test fixture (T1.16) for the approval channel side of tiresias.enterprise.approval/v1, playing
+// tiresias-zt POST /cp/enterprise/approval (T1.32): schema-checked, idempotent on proposal_nonce, and
+// signing over the proposal it received. Written from the contract text, sharing no relay code.
 
 import { readFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
@@ -31,6 +27,9 @@ function canon(v) {
  * acting_as is the employee the proposal was made for, so only that employee can redeem it.
  */
 export function channelSign(signingKey, { approval_id, decision, tool, entity_id, acting_as, ts }) {
+  if (!(signingKey?.length >= 32) || new Set(signingKey).size < 10) throw new Error("signing key too weak");
+  if (decision !== "approve" && decision !== "deny") throw new Error("invalid decision");
+  if (!Number.isSafeInteger(ts)) throw new Error("invalid ts");
   const msg = canon({ kind: "nhe-relay/approval", v: 1, approval_id, decision, tool, entity_id, acting_as, ts });
   const signature = createHmac("sha256", signingKey).update(msg, "utf8").digest("hex");
   return { contract: CONTRACT, approval_id, decision, tool, entity_id, acting_as, ts, signature };
@@ -44,17 +43,18 @@ export function approvalChannel(opts) {
   const proposals = [];          // every distinct proposal received, in order
   const byNonce = new Map();     // proposal_nonce -> approval_id
   const byId = new Map();        // approval_id -> proposal
-  const requests = [];           // every POST, including idempotent repeats
+  const requests = [];           // every authenticated JSON POST, including idempotent repeats
   let mode = opts.mode ?? "up";
 
   async function handle(init) {
     if (mode === "unreachable") throw new TypeError("fetch failed");
-    const body = JSON.parse(init.body);
-    requests.push(body);
     if (mode === "non200")
       return Response.json({ contract: CONTRACT, error: "approval_disabled" }, { status: 503 });
-    if (init.headers?.authorization !== `Bearer ${opts.credential}`)
+    if (!opts.credential || init.headers?.authorization !== `Bearer ${opts.credential}`)
       return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: 403 });
+    let body;
+    try { body = JSON.parse(init.body); } catch { return Response.json({ contract: CONTRACT, error: "invalid_tool" }, { status: 400 }); }
+    requests.push(body);
     const errs = validate(APPROVAL_SCHEMA, { $ref: "#/$defs/proposal_request" }, body);
     if (errs.length) return Response.json({ contract: CONTRACT, error: "invalid_tool", detail: errs.join("; ") }, { status: 400 });
     let approvalId = byNonce.get(body.proposal_nonce);

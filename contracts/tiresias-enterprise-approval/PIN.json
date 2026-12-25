@@ -1,14 +1,14 @@
 {
   "contract": "tiresias.enterprise.approval/v1",
   "source_repo": "saluca-labs/nhe-relay",
-  "source_commit": "bd58b8773b2f070bc7cfb64f95fc169ab50fd013",
-  "note": "Contract defined in nhe-relay for T1.16; source_commit is the nhe-relay commit that first holds these exact files (T1.16a, part 1 of the T1.16 stack); it must stay an ancestor of main, which test/approval-review-gaps.test.js checks. The golden signatures are real HMAC-SHA-256 values under the test-only setup key, and every signed case pins its signing input (signed_message) byte for byte. test/approval-channel.test.js runs every case on both sides against the approval channel fixture; tools/approval-conformance.mjs runs the same contract against a live approval channel.",
+  "source_commit": "dc53a68cbce55f99d5e789ca802d4d6d0ea75053",
+  "note": "Contract for T1.16. source_commit first holds these exact files and must stay an ancestor of main (test/approval-review-gaps.test.js). Golden signatures are real HMAC-SHA-256 under the test-only key; signed_message pins each signing input byte for byte.",
   "server_side": {
     "repo": "salucallc/tiresias-zt",
     "endpoint": "POST /cp/enterprise/approval",
     "verified": false,
     "ruling": "Decided by Cristian 2026-12-16 (ruling on the DESIGN-CHOICE of PR #12 review 41b77b6e6339): T1.16 may merge with verified:false. Quote: 'The relay refuses supervised calls until POST /cp/enterprise/approval exists (built by T1.32); harness.approval is mandatory (Cristian 2026-12-16, 2 go).' verified:false means supervised calls are refused, never allowed: nothing in the relay reads this flag to let a call through, and an approval channel that does not answer is a refusal. T1.32 builds the endpoint, then sets verified:true and adds a test against the real endpoint.",
-    "status": "Not verified. T1.32 builds this endpoint in salucallc/tiresias-zt, beside POST /cp/enterprise/decision. Checked 2026-12-19 against tiresias-zt origin/main a7bc4df0 (2026-12-18): no file there serves POST /cp/enterprise/approval or names tiresias.enterprise.approval/v1. The conformance check below therefore cannot pass yet, so verified stays false and the server side is proven only by the fixture until T1.32 lands. (An earlier check, 2026-12-09, found the same in salucallc/tiresias-app-proxy b5dc28a8, whose approval gateway POST /v1/approval/proposals speaks a different contract, tiresias.approval/v1.)",
+    "status": "Not verified. T1.32 builds this endpoint in salucallc/tiresias-zt, beside POST /cp/enterprise/decision. Checked 2026-12-19 against tiresias-zt origin/main a7bc4df0 (2026-12-18): no file there serves POST /cp/enterprise/approval or names tiresias.enterprise.approval/v1. The conformance check below therefore cannot pass yet, so verified stays false and the server side is proven only by the fixture until T1.32 lands.",
     "check": "APPROVAL_CONFORMANCE_CREDENTIAL=<relay credential> node tools/approval-conformance.mjs --url <approval endpoint> [--signed <signed approval json> with APPROVAL_CONFORMANCE_SIGNING_KEY]",
     "checked_commit": "a7bc4df0808d142002a882323bd594de9207c381",
     "checked_on": "2026-12-19"
@@ -16,7 +16,7 @@
   "files": {
     "v1/schema.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/schema.json",
-      "sha256": "44f51d970c6fa4d22173da96146c21d9422aa83d8699beef9fc207075a3be459"
+      "sha256": "63475487f0d93a2b58618207343faa5b2ab0010ffcafe0d8e168ad0a5d7ad1e6"
     },
     "v1/golden.json": {
       "source_path": "contracts/tiresias-enterprise-approval/v1/golden.json",

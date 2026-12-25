@@ -39,6 +39,7 @@
       "required": [
         "contract",
         "agent",
+        "acting_as",
         "tool",
         "entity_id",
         "proposal_nonce"
@@ -156,6 +157,7 @@
     },
     "error": {
       "type": "object",
+      "additionalProperties": false,
       "required": [
         "contract",
         "error"
