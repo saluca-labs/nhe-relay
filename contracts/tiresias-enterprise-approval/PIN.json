@@ -1,7 +1,7 @@
 {
   "contract": "tiresias.enterprise.approval/v1",
   "source_repo": "saluca-labs/nhe-relay",
-  "source_commit": "a3a96908955835d7883652a3791ea7fe614cbd26",
+  "source_commit": "dc53a68cbce55f99d5e789ca802d4d6d0ea75053",
   "note": "Contract for T1.16. source_commit first holds these exact files and must stay an ancestor of main (test/approval-review-gaps.test.js). Golden signatures are real HMAC-SHA-256 under the test-only key; signed_message pins each signing input byte for byte.",
   "server_side": {
     "repo": "salucallc/tiresias-zt",

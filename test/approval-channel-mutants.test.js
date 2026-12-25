@@ -88,8 +88,10 @@ const PIN_FAULTS = [
   ["a proposal may omit acting_as", "v1/schema.json", CH, "a proposal that breaks the schema", '"agent",\n        "acting_as",', '"agent",', true],
   ["server_side.verified set to true", "PIN.json", GAPS, "PIN.json pins the contract", '"verified": false', '"verified": true'],
   ["source_commit is not an ancestor of HEAD", "PIN.json", GAPS, ANC, pinned, "0123456789abcdef".repeat(2) + "01234567"],
-  // 170ceae is an ancestor with an older schema.json: only the `git show` byte check catches it.
-  ["source_commit is an ancestor without the vendored bytes", "PIN.json", GAPS, ANC, pinned, "170ceaed0a4e15b2470e46c32023eccb547ddfc0"],
+  // 961acfa is on main, one commit before the contract files: only the `git show` of each file catches it.
+  ["source_commit is an ancestor without the vendored bytes", "PIN.json", GAPS, ANC, pinned, "961acfa450914edbc5f147cd24c095652ec09410"],
+  // Changed bytes with a new sha256 and the old source_commit: only the hash of the `git show` bytes catches it.
+  ["contract bytes changed and rehashed, source_commit left behind", "v1/schema.json", GAPS, ANC, '"title": "tiresias.enterprise.approval/v1"', '"title": "tiresias.enterprise.approval/v2"', true],
 ].map(([name, file, test, pattern, from, to, rehash]) => ({ name, file, test, pattern, from, to, rehash }));
 // A dropped PIN.files entry leaves the hash loops less to check, so only the exact key list in each
 // of the three tests that read PIN.files can catch it: remove one list and its two faults here go red.
