@@ -22,7 +22,7 @@ export function validate(root, schema, value, path = "$") {
     if (!KNOWN.has(k)) throw new Error(`unsupported schema keyword ${k} at ${path}`);
   if (schema.$ref !== undefined) {
     const m = /^#\/\$defs\/([A-Za-z_]+)$/.exec(schema.$ref);
-    if (!m || !root.$defs?.[m[1]]) throw new Error(`unresolvable $ref ${schema.$ref}`);
+    if (!m || !Object.hasOwn(root.$defs ?? {}, m[1])) throw new Error(`unresolvable $ref ${schema.$ref}`);
     errs.push(...validate(root, root.$defs[m[1]], value, path));
   }
   if (schema.const !== undefined && value !== schema.const) errs.push(`${path}: not const ${schema.const}`);

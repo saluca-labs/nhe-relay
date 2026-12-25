@@ -91,13 +91,23 @@ const PIN_FAULTS = [
   // 170ceae is an ancestor with an older schema.json: only the `git show` byte check catches it.
   ["source_commit is an ancestor without the vendored bytes", "PIN.json", GAPS, ANC, pinned, "170ceaed0a4e15b2470e46c32023eccb547ddfc0"],
 ].map(([name, file, test, pattern, from, to, rehash]) => ({ name, file, test, pattern, from, to, rehash }));
+// A dropped PIN.files entry leaves the hash loops less to check, so only the exact key list in each
+// of the three tests that read PIN.files can catch it: remove one list and its two faults here go red.
+for (const [test, pattern] of [[CH, "each vendored contract file hashes to the PIN"], [GAPS, "PIN.json pins the contract"], [GAPS, ANC]])
+  for (const drop of ["v1/schema.json", GOLD])
+    PIN_FAULTS.push({ name: `PIN.files without ${drop}: ${pattern}`, test, pattern, drop });
 
 /** URL of a copy of the contract files after `fault` (or none). */
 function contractCopy(dir, fault) {
   const out = join(dir, "contract-" + Math.random().toString(16).slice(2));
   mkdirSync(join(out, "v1"), { recursive: true });
   const text = Object.fromEntries(FILES.map(f => [f, readFileSync(new URL(f, CONTRACT), "utf8")]));
-  if (fault) {
+  if (fault?.drop) {
+    const pin = JSON.parse(text["PIN.json"]);
+    expect(Object.hasOwn(pin.files, fault.drop), fault.name).toBe(true);
+    delete pin.files[fault.drop];
+    text["PIN.json"] = JSON.stringify(pin, null, 2);
+  } else if (fault) {
     expect(text[fault.file].split(fault.from).length - 1, fault.name).toBe(1);
     text[fault.file] = text[fault.file].replace(fault.from, () => fault.to);
     if (fault.rehash) {
