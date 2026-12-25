@@ -9,6 +9,9 @@ import { describe, it, expect } from "./expect.js";
 import { createServer as httpServer } from "node:http";
 import { createHmac } from "node:crypto";
 import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TEST_RELAY_CREDENTIAL } from "./support/relay-credential.js";
 import { approvalChannel, channelSign } from "./support/approval-channel-fixture.js";
@@ -23,7 +26,7 @@ const TOOL = fileURLToPath(new URL("../tools/approval-conformance.mjs", import.m
 const CRED_SHAPE = /^Bearer tzr_[0-9a-f]{16}_[0-9a-f]{64}$/;
 
 /** A fetcher for a channel that is idempotent per nonce but answers with the given status/contract/id shape. */
-function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false, wrongStatus = 403 } = {}) {
+function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acceptAny = false, wrongStatus = 403, extra = {} } = {}) {
   const byNonce = new Map();
   const auths = [];
   const fetcher = async (_url, init) => {
@@ -32,7 +35,7 @@ function channelLike({ status = 200, contract = CONTRACT, idPrefix = "apr_", acc
       return Response.json({ contract: CONTRACT, error: "invalid_credential" }, { status: wrongStatus });
     const n = JSON.parse(init.body).proposal_nonce;
     if (!byNonce.has(n)) byNonce.set(n, idPrefix + (byNonce.size + 1).toString(16).padStart(16, "0"));
-    return Response.json({ contract, approval_id: byNonce.get(n), status: "pending" }, { status });
+    return Response.json({ contract, approval_id: byNonce.get(n), status: "pending", ...extra }, { status });
   };
   return { fetcher, auths };
 }
@@ -45,6 +48,25 @@ function signedWithTs(ts) {
 }
 
 const find = (results, prefix) => results.find(r => r.check.startsWith(prefix));
+
+async function serve(handle) {
+  const srv = httpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const resp = await handle({ body: Buffer.concat(chunks).toString("utf8"), headers: { authorization: req.headers.authorization } });
+    res.writeHead(resp.status, { "content-type": "application/json" });
+    res.end(await resp.text());
+  });
+  await new Promise(r => srv.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${srv.address().port}/cp/enterprise/approval`, close: () => new Promise(r => srv.close(r)) };
+}
+
+/** Runs fn(url) against the fixture channel over real HTTP. */
+async function withChannel(fn) {
+  const ch = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });
+  const s = await serve(init => ch.handle(init));
+  try { await fn(s.url); } finally { await s.close(); }
+}
 
 describe("T1.16a: the conformance tool fails each single contract break", () => {
   it("the conforming fetcher passes all four checks (control for the tests below)", async () => {
@@ -102,6 +124,21 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
     expect(find(results, "the signature covers").ok).toBe(false);
   });
 
+  it("a 200 answer that breaks the schema (an extra field) fails the proposal check", async () => {
+    const { fetcher } = channelLike({ extra: { granted: true } });
+    const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
+    expect(results.map(r => r.ok)).toEqual([false, true, true, true]);
+  });
+
+  it("a signing key without a signed approval, or a signed approval without a key, fails", async () => {
+    const { fetcher } = channelLike();
+    const noApproval = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signingKey: SIGNING_KEY });
+    expect(noApproval.slice(4).map(r => r.ok)).toEqual([false, false, false]);
+    const noKey = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher, signedApproval: signedWithTs(NOW_SEC) });
+    expect(noKey.slice(4).map(r => r.ok)).toEqual([true, true, false]);
+    expect(noKey[6].detail).toBe("no signing key given");
+  });
+
   it("a wrong bearer answered 500 fails (a broken channel must not pass as 'refused')", async () => {
     const { fetcher } = channelLike({ wrongStatus: 500 });
     const results = await checkApprovalChannel({ url: AURL, credential: TEST_RELAY_CREDENTIAL, fetcher });
@@ -155,18 +192,6 @@ describe("T1.16a: the conformance tool fails each single contract break", () => 
 });
 
 describe("T1.16 review gap 3: a live approval channel can be held to the contract", () => {
-  async function serve(handle) {
-    const srv = httpServer(async (req, res) => {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const resp = await handle({ body: Buffer.concat(chunks).toString("utf8"), headers: { authorization: req.headers.authorization } });
-      res.writeHead(resp.status, { "content-type": "application/json" });
-      res.end(await resp.text());
-    });
-    await new Promise(r => srv.listen(0, "127.0.0.1", r));
-    return { url: `http://127.0.0.1:${srv.address().port}/cp/enterprise/approval`, close: () => new Promise(r => srv.close(r)) };
-  }
-
   it("the conformance tool passes every check against a conforming channel over real HTTP", async () => {
     const ch = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });
     const s = await serve(init => ch.handle(init));
@@ -217,6 +242,26 @@ describe("T1.16 review gap 3: a live approval channel can be held to the contrac
     }
   });
 
+  it("a wrong bearer redirected to a page that answers 401 fails over real HTTP (the redirect is the answer)", async () => {
+    const ch = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });
+    const srv = httpServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      if (req.url === "/login") { res.writeHead(401); return res.end("{}"); }
+      const resp = await ch.handle({ body: Buffer.concat(chunks).toString("utf8"), headers: { authorization: req.headers.authorization } });
+      res.writeHead(resp.status === 403 ? 302 : resp.status, { "content-type": "application/json", location: "/login" });
+      res.end(await resp.text());
+    });
+    await new Promise(r => srv.listen(0, "127.0.0.1", r));
+    try {
+      const results = await checkApprovalChannel({ url: `http://127.0.0.1:${srv.address().port}/`, credential: TEST_RELAY_CREDENTIAL });
+      expect(results.map(r => r.ok)).toEqual([true, true, true, false]);
+      expect(results[3].detail).toBe("status 302");
+    } finally {
+      await new Promise(r => srv.close(r));
+    }
+  });
+
   it("an unreachable channel fails every check (cannot tell is never a pass)", async () => {
     const results = await checkApprovalChannel({ url: "http://127.0.0.1:1/cp/enterprise/approval", credential: TEST_RELAY_CREDENTIAL });
     expect(results.every(r => !r.ok)).toBe(true);
@@ -244,21 +289,43 @@ describe("T1.16a: the conformance command line exit codes", () => {
     expect(failed.code).toBe(1);
     expect(failed.stdout).toContain("FAIL");
 
-    const ch = approvalChannel({ url: AURL, signingKey: SIGNING_KEY, credential: TEST_RELAY_CREDENTIAL });
-    const srv = httpServer(async (req, res) => {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const resp = await ch.handle({ body: Buffer.concat(chunks).toString("utf8"), headers: { authorization: req.headers.authorization } });
-      res.writeHead(resp.status, { "content-type": "application/json" });
-      res.end(await resp.text());
-    });
-    await new Promise(r => srv.listen(0, "127.0.0.1", r));
-    try {
-      const ok = await run(["--url", `http://127.0.0.1:${srv.address().port}/cp/enterprise/approval`], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL });
+    await withChannel(async url => {
+      const ok = await run(["--url", url], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL });
       expect(ok.code, ok.stdout + ok.stderr).toBe(0);
       expect(ok.stdout).not.toContain("FAIL");
+    });
+  });
+
+  it("exits 2 on an argument it does not know or that has no value, never skipping the signed checks", async () => {
+    await withChannel(async url => {
+      const bad = [["--signed"], ["--signed", ""], ["--sign", "a.json"], ["--signed=a.json"], ["a.json"], ["--url", url]];
+      const got = await Promise.all(bad.map(extra => run(["--url", url, ...extra], { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL })));
+      expect(got.map(r => r.code)).toEqual(bad.map(() => 2));
+      for (const r of got) expect(r.stderr).toContain("usage:");
+    });
+  });
+
+  it("--signed exits 0 for a good signature, 1 for a wrong key, no key or an unreadable file, and prints no secret", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "approval-signed-"));
+    const file = join(dir, "signed.json");
+    writeFileSync(file, JSON.stringify(signedWithTs(NOW_SEC)), "utf8");
+    const env = { APPROVAL_CONFORMANCE_CREDENTIAL: TEST_RELAY_CREDENTIAL };
+    try {
+      await withChannel(async url => {
+        const got = await Promise.all([
+          run(["--url", url, "--signed", file], { ...env, APPROVAL_CONFORMANCE_SIGNING_KEY: SIGNING_KEY }),
+          run(["--url", url, "--signed", file], { ...env, APPROVAL_CONFORMANCE_SIGNING_KEY: SIGNING_KEY + "x" }),
+          run(["--url", url, "--signed", file], env),
+          run(["--url", url, "--signed", join(dir, "missing.json")], { ...env, APPROVAL_CONFORMANCE_SIGNING_KEY: SIGNING_KEY }),
+        ]);
+        expect(got.map(r => r.code), got.map(r => r.stdout + r.stderr).join("\n")).toEqual([0, 1, 1, 1]);
+        for (const r of got) {
+          expect(r.stdout + r.stderr).not.toContain(TEST_RELAY_CREDENTIAL);
+          expect(r.stdout + r.stderr).not.toContain(SIGNING_KEY);
+        }
+      });
     } finally {
-      await new Promise(r => srv.close(r));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

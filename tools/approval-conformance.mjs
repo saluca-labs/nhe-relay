@@ -58,6 +58,7 @@ export async function checkApprovalChannel(o) {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${credential}` },
         body: JSON.stringify({ ...base, proposal_nonce: n }),
+        redirect: "manual", // the redirect is the channel's answer; the page it points at is not
         signal: AbortSignal.timeout(10_000)
       });
       let body = null;
@@ -102,15 +103,25 @@ export async function checkApprovalChannel(o) {
   return out;
 }
 
+/** The options by name, or null when one is unknown, repeated or has no value: a mistyped --signed must not skip its checks. */
+function parseArgs(argv) {
+  const opts = new Map();
+  for (let i = 0; i < argv.length; i += 2) {
+    if (!["--url", "--signed"].includes(argv[i]) || opts.has(argv[i]) || !argv[i + 1]) return null;
+    opts.set(argv[i], argv[i + 1]);
+  }
+  return opts;
+}
+
 async function main(argv) {
-  const at = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
-  const url = at("--url");
+  const opts = parseArgs(argv);
+  const url = opts?.get("--url");
   const credential = process.env.APPROVAL_CONFORMANCE_CREDENTIAL;
   if (!url || !credential) {
     console.error("usage: APPROVAL_CONFORMANCE_CREDENTIAL=... node tools/approval-conformance.mjs --url <url> [--signed <file>]");
     return 2;
   }
-  const signedFile = at("--signed");
+  const signedFile = opts.get("--signed");
   let signedApproval;
   if (signedFile) {
     try { signedApproval = JSON.parse(readFileSync(signedFile, "utf8")); } catch { signedApproval = null; }

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Saluca Labs
+//
+// T1.16a2 planted faults in tools/approval-conformance.mjs. Each is planted in a temporary copy of the
+// tool, its contract and its tests, and must turn the named test red; an unmutated copy must pass.
+
+import { describe, it, expect } from "./expect.js";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const TOOL = "tools/approval-conformance.mjs", TESTS = "test/approval-conformance.test.js";
+const SRC = readFileSync(join(ROOT, TOOL), "utf8");
+
+// [name, test that must fail, anchor (exactly once in the tool), replacement]
+const FAULTS = [
+  ["a non-200 answer counts", "a non-200 answer", "r.status === 200 && r.body &&", "r.body &&"],
+  ["the contract id is not read", "a wrong contract id", "r.body.contract === CONTRACT", "true"],
+  ["any approval id is accepted", "an approval id that is not", "/^apr_[0-9a-f]{16}$/.test(r.body.approval_id)", "true"],
+  ["the response schema is not checked", "a 200 answer that breaks the schema", "errs.length === 0 && r1", "r1"],
+  ["an unreachable channel gives no reason", "an unreachable channel says unreachable", "r1.status === 0 ?", "false ?"],
+  ["a repeated nonce may get a new id", "not idempotent on proposal_nonce", "id2 === id1", "id2 !== null"],
+  ["the repeat sends a new nonce", "the conforming fetcher passes", "const r2 = await propose(n1)", "const r2 = await propose(nonce())"],
+  ["every proposal may share one id", "folds every proposal into one id", " && id3 !== id1", ""],
+  ["any refusal of a wrong bearer passes", "a wrong bearer answered 500", "r4.status === 401 || r4.status === 403", "r4.status !== 200"],
+  ["a 404 passes as a refusal", "a wrong bearer answered 404", "r4.status === 401 ||", "r4.status === 404 || r4.status === 401 ||"],
+  ["a 302 passes as a refusal", "a wrong bearer answered 302", "r4.status === 401 ||", "r4.status === 302 || r4.status === 401 ||"],
+  ["a 401 is not a refusal", "a wrong bearer answered 401", "r4.status === 401 ||", ""],
+  ["the wrong bearer is malformed", "the wrong credential it sends is well-formed", '"0".repeat(64)', '"0".repeat(63)'],
+  ["the wrong bearer is the right one", "the conforming fetcher passes", 'propose(nonce(), "tzr_" + "0".repeat(16) + "_" + "0".repeat(64))', "propose(nonce())"],
+  ["a redirect is followed", "redirected to a page that answers 401", 'redirect: "manual"', 'redirect: "follow"'],
+  ["any ts passes", "fractional ts", "Number.isSafeInteger(a.ts)", "true"],
+  ["an unsafe integer ts passes", "ts above 2^53 - 1", "Number.isSafeInteger(a.ts)", "Number.isInteger(a.ts)"],
+  ["the signed approval schema is not checked", "a signed approval that is null", "sErrs.length === 0, sErrs", "true, sErrs"],
+  ["the signature is not compared", "a signature over a different input", '.digest("hex") === a.signature', '.digest("hex") !== ""'],
+  ["acting_as is left out of the signing input", "passes every check against a conforming channel", "acting_as: a.acting_as, ", ""],
+  ["a key without a signed approval is skipped", "a signing key without a signed approval", " || o.signingKey !== undefined", ""],
+  ["an unknown argument is ignored", "exits 2 on an argument", '!["--url", "--signed"].includes(argv[i]) || ', ""],
+  ["an option without a value is ignored", "exits 2 on an argument", " || !argv[i + 1]", ""],
+  ["a repeated option is accepted", "exits 2 on an argument", "opts.has(argv[i]) || ", ""],
+  ["bad usage exits 1", "exits 2 with usage", "return 2;", "return 1;"],
+  ["a missing credential is not bad usage", "exits 2 with usage", "!url || !credential", "!url"],
+  ["a failed check exits 0", "exits 1 when a check fails", "? 0 : 1;", "? 0 : 0;"],
+  ["one passing check is enough", "--signed exits 0 for a good signature", "results.every(", "results.some("],
+  ["an unreadable signed file is skipped", "--signed exits 0 for a good signature", "signedApproval = null;", "return 0;"],
+].map(([name, red, from, to]) => ({ name, red, from, to }));
+
+/** Runs the conformance tests (after `fault`, only the one it names) in a copy of the tool under `base`. */
+function runCopy(base, fault) {
+  const root = mkdtempSync(join(base, "copy-"));
+  for (const d of ["tools", "test"]) mkdirSync(join(root, d));
+  for (const p of ["package.json", TESTS, "test/expect.js", "test/support", "contracts/tiresias-enterprise-approval"])
+    cpSync(join(ROOT, p), join(root, p), { recursive: true });
+  writeFileSync(join(root, TOOL), fault ? SRC.replace(fault.from, () => fault.to) : SRC, "utf8");
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const only = fault ? ["--test-name-pattern=" + fault.red.replace(/[.^]/g, "\\$&")] : [];
+  return new Promise(resolve => {
+    execFile(process.execPath, ["--test", "--test-reporter=tap", ...only, join(root, TESTS)], { cwd: root, env, encoding: "utf8", timeout: 240_000, maxBuffer: 1 << 24 },
+      (err, out) => resolve({ status: err ? err.code : 0, pass: Number(out.match(/^# pass (\d+)$/m)?.[1] ?? NaN), out }));
+  });
+}
+
+describe("T1.16a2: planted faults in the conformance tool turn its tests red", { concurrency: 4 }, () => {
+  const base = mkdtempSync(join(tmpdir(), "conformance-mutants-"));
+  process.on("exit", () => rmSync(base, { recursive: true, force: true }));
+  it("an unmutated copy passes", async () => {
+    const r = await runCopy(base, null);
+    expect(r.status === 0 && r.pass >= 1, r.out).toBe(true);
+  }, 600_000);
+  for (const f of FAULTS)
+    it(`planted fault: ${f.name}`, async () => {
+      expect(SRC.split(f.from).length - 1, f.name).toBe(1);
+      const r = await runCopy(base, f);
+      // The named test must report the failure: a copy that does not load never reports it.
+      expect(r.status, r.out).toBe(1);
+      expect(r.out.split("\n").some(l => /^\s*not ok /.test(l) && l.includes(f.red)), r.out).toBe(true);
+    }, 600_000);
+});
