@@ -59,12 +59,13 @@ function runCopy(base, fault) {
   delete env.NODE_TEST_CONTEXT;
   const only = fault ? ["--test-name-pattern=" + fault.red.replace(/[.^]/g, "\\$&")] : [];
   return new Promise(resolve => {
-    execFile(process.execPath, ["--test", "--test-reporter=tap", ...only, join(root, TESTS)], { cwd: root, env, encoding: "utf8", timeout: 240_000, maxBuffer: 1 << 24 },
+    execFile(process.execPath, ["--test-reporter=tap", ...only, join(root, TESTS)], { cwd: root, env, encoding: "utf8", timeout: 240_000, maxBuffer: 1 << 24 },
       (err, out) => resolve({ status: err ? err.code : 0, pass: Number(out.match(/^# pass (\d+)$/m)?.[1] ?? NaN), out }));
   });
 }
 
-describe("T1.16a2: planted faults in the conformance tool turn its tests red", { concurrency: 4 }, () => {
+// Plain node, not node --test, and two at a time: one process a fault, so tests with short limits in other files keep their time.
+describe("T1.16a2: planted faults in the conformance tool turn its tests red", { concurrency: 2 }, () => {
   const base = mkdtempSync(join(tmpdir(), "conformance-mutants-"));
   process.on("exit", () => rmSync(base, { recursive: true, force: true }));
   it("an unmutated copy passes", async () => {
